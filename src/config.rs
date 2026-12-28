@@ -1,5 +1,7 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -13,6 +15,32 @@ use crate::hotkey::Hotkey;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE_NAME: PCWSTR = w!("MicToggleShiftZ");
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    Default(PathBuf),
+    Custom(PathBuf),
+}
+
+impl ConfigSource {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Default(p) | Self::Custom(p) => p,
+        }
+    }
+
+    #[must_use]
+    pub fn custom_path(&self) -> Option<&Path> {
+        match self {
+            Self::Default(_) => None,
+            Self::Custom(p) => Some(p),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -29,6 +57,14 @@ impl Default for AppConfig {
             scope: MicScope::AllActiveDevices,
         }
     }
+}
+
+/// Patch applied to `config.ini` when toggling a single tray setting so per-run CLI
+/// overrides and unedited hand-edited fields are never clobbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPatch {
+    SoundEnabled(bool),
+    Scope(MicScope),
 }
 
 impl AppConfig {
@@ -50,9 +86,11 @@ impl AppConfig {
         )
     }
 
-    /// Parses `config.ini` text, falling back to defaults for any missing or invalid entry.
+    /// Parses `config.ini` text, stripping any leading UTF-8 BOM and falling back to defaults
+    /// for missing or invalid entries.
     #[must_use]
     pub fn from_ini(content: &str) -> Self {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut config = Self::default();
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -67,12 +105,7 @@ impl AppConfig {
                 continue;
             };
             let key = raw_key.trim().to_ascii_lowercase();
-            // Strip optional inline comments after value.
-            let val = raw_val
-                .split(['#', ';'])
-                .next()
-                .unwrap_or("")
-                .trim();
+            let val = strip_inline_comment(raw_val).trim();
 
             match key.as_str() {
                 "hotkey" => {
@@ -113,12 +146,59 @@ impl AppConfig {
     }
 }
 
+/// Strips an inline `#` comment, or a `;` comment preceded by whitespace (preserving valid
+/// hotkeys like `ctrl+;` where `;` directly follows `+`).
+fn strip_inline_comment(raw: &str) -> &str {
+    let mut prev_ws = false;
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' || (ch == ';' && prev_ws) {
+            return &raw[..idx];
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    raw
+}
+
 fn parse_bool(val: &str) -> Option<bool> {
     match val.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Validates and resolves a user-supplied `--config <PATH>` argument.
+/// Rejects control characters, UNC network paths, and Windows device namespace paths, and
+/// converts relative paths into absolute paths so autostart works regardless of logon CWD.
+pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("--config path cannot be empty".to_string());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("--config path cannot contain control characters".to_string());
+    }
+
+    let path = Path::new(raw);
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            match prefix.kind() {
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+                    return Err(
+                        "--config must be a local file path (UNC and device paths are not allowed)"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if path.file_name().is_none() {
+        return Err("--config must point to a file path, not a directory".to_string());
+    }
+
+    std::path::absolute(path)
+        .map_err(|e| format!("failed to resolve --config path '{raw}': {e}"))
 }
 
 /// Resolves the default user configuration path: `%APPDATA%\MicToggle\config.ini`.
@@ -137,41 +217,106 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("config.ini")
 }
 
-/// Loads `config.ini` from `path`, returning `AppConfig::default()` if absent or unreadable.
+/// Loads `config.ini` from `path` with a 64 KiB read cap and regular-file check.
+/// Returns `AppConfig::default()` if the file does not exist or cannot be read.
 #[must_use]
 pub fn load_config(path: &Path) -> AppConfig {
-    fs::read_to_string(path).map_or_else(|_| AppConfig::default(), |s| AppConfig::from_ini(&s))
-}
-
-/// Saves `config` to `path` using a sibling temp file and rename where possible.
-pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create config directory '{}': {e}", parent.display()))?;
+    let Ok(file) = fs::File::open(path) else {
+        return AppConfig::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        return AppConfig::default();
+    };
+    if !meta.is_file() {
+        return AppConfig::default();
     }
 
-    let payload = config.to_ini();
-    let tmp_path = path.with_extension("ini.tmp");
-    fs::write(&tmp_path, &payload)
-        .map_err(|e| format!("failed to write temporary config '{}': {e}", tmp_path.display()))?;
+    let mut buf = String::new();
+    let mut bounded = file.take(MAX_CONFIG_BYTES);
+    if bounded.read_to_string(&mut buf).is_err() {
+        return AppConfig::default();
+    }
+    AppConfig::from_ini(&buf)
+}
 
-    if fs::rename(&tmp_path, path).is_err() {
-        // Fallback when replacing an existing file on Windows filesystems where rename fails.
-        let write_res = fs::write(path, &payload);
+/// Atomically updates only the patched field in `path`, preserving unrelated saved fields
+/// (such as a custom `hotkey` or manual edits) and never leaking per-run CLI overrides.
+pub fn apply_config_patch(path: &Path, patch: ConfigPatch) -> Result<(), String> {
+    let mut persisted = load_config(path);
+    match patch {
+        ConfigPatch::SoundEnabled(v) => persisted.sound_enabled = v,
+        ConfigPatch::Scope(s) => persisted.scope = s,
+    }
+    save_config(path, &persisted)
+}
+
+/// Saves `config` atomically using a unique sibling `create_new` temp file and `fs::rename`
+/// (which uses `MOVEFILE_REPLACE_EXISTING` on Windows). Never follows symlinks or falls back
+/// to non-atomic in-place truncation.
+pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create config directory '{}': {e}", dir.display()))?;
+    }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid config file path '{}'", path.display()))?;
+
+    let payload = config.to_ini();
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = (0..16)
+        .find_map(|_| {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate_name = format!("{base_name}.{pid}.{seq}.tmp");
+            let candidate = parent.map_or_else(
+                || PathBuf::from(&candidate_name),
+                |dir| dir.join(&candidate_name),
+            );
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .ok()
+                .map(|f| (candidate, f))
+        })
+        .ok_or_else(|| {
+            format!(
+                "failed to create temporary config file beside '{}'",
+                path.display()
+            )
+        })?;
+
+    if let Err(e) = tmp_file.write_all(payload.as_bytes()).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
-        write_res.map_err(|e| format!("failed to save config '{}': {e}", path.display()))?;
+        return Err(format!("failed to write temporary config '{}': {e}", tmp_path.display()));
+    }
+    drop(tmp_file);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace config '{}': {e}", path.display()));
     }
 
     Ok(())
 }
 
-/// Ensures `config.ini` exists on first run with clean defaults without overwriting
-/// an existing user file or persisting per-run CLI overrides.
+/// Atomically creates `path` with clean defaults if it does not yet exist (`create_new`),
+/// avoiding TOCTOU races and never overwriting an existing file or persisting CLI overrides.
 pub fn ensure_config_exists(path: &Path) {
-    if !path.exists() {
-        let _ = save_config(path, &AppConfig::default());
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+
+    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
+        let _ = file.write_all(AppConfig::default().to_ini().as_bytes());
     }
 }
 
@@ -179,8 +324,7 @@ pub fn ensure_config_exists(path: &Path) {
 pub enum Action {
     RunTray {
         config: AppConfig,
-        config_path: PathBuf,
-        custom_config: bool,
+        config_source: ConfigSource,
     },
     Status(MicScope),
     Toggle(MicScope),
@@ -257,13 +401,10 @@ where
             }
             "--config" => {
                 i += 1;
-                let p = args
+                let raw = args
                     .get(i)
                     .ok_or_else(|| "--config requires a file path".to_string())?;
-                if p.trim().is_empty() {
-                    return Err("--config path cannot be empty".to_string());
-                }
-                ov.config_path = Some(PathBuf::from(p));
+                ov.config_path = Some(validate_custom_config_path(raw)?);
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -274,9 +415,10 @@ where
         return Err(format!("'{tray_flag}' cannot be combined with '{m}'"));
     }
 
-    let custom_config = ov.config_path.is_some();
-    let config_path = ov.config_path.unwrap_or_else(default_path);
-    let mut config = load(&config_path);
+    let config_source = ov
+        .config_path
+        .map_or_else(|| ConfigSource::Default(default_path()), ConfigSource::Custom);
+    let mut config = load(config_source.path());
 
     if let Some(hk) = ov.hotkey {
         config.hotkey = hk;
@@ -295,8 +437,7 @@ where
         Some("--unmute") => Action::SetMute(config.scope, false),
         _ => Action::RunTray {
             config,
-            config_path,
-            custom_config,
+            config_source,
         },
     })
 }
@@ -469,31 +610,32 @@ impl RunKeyStore for WindowsRunKeyStore {
     }
 }
 
-pub fn is_autostart_enabled() -> bool {
+pub fn is_autostart_enabled(source: &ConfigSource) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    autostart_matches_exe(&WindowsRunKeyStore, &exe)
+    autostart_matches_expected(&WindowsRunKeyStore, &exe, source.custom_path())
 }
 
-pub fn set_autostart_enabled(enable: bool, custom_config_path: Option<&Path>) -> Result<(), String> {
+pub fn set_autostart_enabled(enable: bool, source: &ConfigSource) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve executable path: {e}"))?;
     let mut store = WindowsRunKeyStore;
-    apply_autostart(&mut store, enable, &exe, custom_config_path)
+    apply_autostart(&mut store, enable, &exe, source.custom_path())
 }
 
-fn autostart_matches_exe(store: &dyn RunKeyStore, exe_path: &Path) -> bool {
+/// Checks exact (case-insensitive) equality against the canonical Run command so stale
+/// pre-`config.ini` flags or mismatched `--config` entries are never treated as enabled.
+fn autostart_matches_expected(
+    store: &dyn RunKeyStore,
+    exe_path: &Path,
+    custom_config_path: Option<&Path>,
+) -> bool {
     let Some(stored) = store.read_value() else {
         return false;
     };
-    let expected_prefix = quote_windows_arg(&exe_path.to_string_lossy());
-    if stored.eq_ignore_ascii_case(&expected_prefix) {
-        return true;
-    }
-    stored.len() > expected_prefix.len()
-        && stored.as_bytes()[expected_prefix.len()] == b' '
-        && stored[..expected_prefix.len()].eq_ignore_ascii_case(&expected_prefix)
+    let expected = AppConfig::format_run_command(exe_path, custom_config_path);
+    stored.trim().eq_ignore_ascii_case(&expected)
 }
 
 fn apply_autostart(
@@ -562,19 +704,16 @@ mod tests {
     }
 
     #[test]
-    fn ini_parser_handles_comments_sections_and_invalid_values() {
-        let raw = "\
+    fn ini_parser_handles_bom_semicolon_hotkey_comments_and_invalid_values() {
+        let raw = "\u{feff}hotkey = ctrl+; ; trailing comment\n\
             [settings]\n\
-            ; comment line\n\
-            HOTKEY = Alt + M # inline comment\n\
-            sound_enabled = off\n\
+            ; full-line comment\n\
+            sound_enabled = off # inline comment\n\
             mute_all_mics = invalid_bool\n\
-            unknown_key = 123\n\
-        ";
+            unknown_key = 123\n";
         let cfg = AppConfig::from_ini(raw);
-        assert_eq!(cfg.hotkey, Hotkey::parse("alt+m").unwrap());
+        assert_eq!(cfg.hotkey, Hotkey::parse("ctrl+;").unwrap());
         assert!(!cfg.sound_enabled);
-        // Invalid value falls back to default (AllActiveDevices)
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
     }
 
@@ -600,12 +739,10 @@ mod tests {
                     sound_enabled: true,
                     scope: MicScope::AllActiveDevices,
                 },
-                config_path: PathBuf::from("C:\\fake\\config.ini"),
-                custom_config: false,
+                config_source: ConfigSource::Default(PathBuf::from("C:\\fake\\config.ini")),
             }
         );
 
-        // One-shot CLI inherits saved scope unless overridden
         let status_action = parse_args_with_loader(
             &["--status".into()],
             || PathBuf::from("C:\\fake\\config.ini"),
@@ -616,9 +753,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conflicting_modes_and_flags() {
+    fn rejects_conflicting_flags_and_unsafe_config_paths() {
         let loader = |_: &Path| AppConfig::default();
-        let def = || PathBuf::from("config.ini");
+        let def = || PathBuf::from("C:\\fake\\config.ini");
 
         assert!(parse_args_with_loader(&["--status".into(), "--toggle".into()], def, loader).is_err());
         assert!(parse_args_with_loader(&["--status".into(), "--no-sound".into()], def, loader).is_err());
@@ -628,21 +765,36 @@ mod tests {
             parse_args_with_loader(&["--toggle".into(), "--hotkey".into(), "shift+z".into()], def, loader)
                 .is_err()
         );
+        // Reject UNC, device namespace, control characters, and empty paths
+        assert!(validate_custom_config_path(r"\\attacker\share\config.ini").is_err());
+        assert!(validate_custom_config_path(r"\\.\C:\config.ini").is_err());
+        assert!(validate_custom_config_path("C:\\dir\\bad\n.ini").is_err());
+        assert!(validate_custom_config_path("   ").is_err());
+        // Relative local path resolves to an absolute path
+        let resolved = validate_custom_config_path("local-test.ini").unwrap();
+        assert!(resolved.is_absolute());
     }
 
     #[test]
-    fn save_and_load_config_file_roundtrips_on_disk() {
-        let dir = std::env::temp_dir().join(format!("mic-toggle-cfg-test-{}", std::process::id()));
-        let path = dir.join("config.ini");
+    fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
+        let dir = std::env::temp_dir().join(format!("mic-toggle-patch-test-{}", std::process::id()));
+        let path = dir.join("work.cfg");
         let _ = fs::remove_dir_all(&dir);
 
-        let cfg = AppConfig {
+        let initial = AppConfig {
             hotkey: Hotkey::parse("ctrl+alt+f8").unwrap(),
-            sound_enabled: false,
-            scope: MicScope::DefaultDevices,
+            sound_enabled: true,
+            scope: MicScope::AllActiveDevices,
         };
-        save_config(&path, &cfg).unwrap();
-        assert_eq!(load_config(&path), cfg);
+        save_config(&path, &initial).unwrap();
+
+        // Simulate toggling only scope while an unrelated CLI --no-sound override was active in memory
+        apply_config_patch(&path, ConfigPatch::Scope(MicScope::DefaultDevices)).unwrap();
+
+        let reloaded = load_config(&path);
+        assert_eq!(reloaded.hotkey, Hotkey::parse("ctrl+alt+f8").unwrap());
+        assert!(reloaded.sound_enabled);
+        assert_eq!(reloaded.scope, MicScope::DefaultDevices);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -661,28 +813,29 @@ mod tests {
     }
 
     #[test]
-    fn autostart_checks_exe_match_and_propagates_errors() {
+    fn autostart_requires_exact_command_match_and_rejects_stale_flags() {
         let mut store = FakeRunKeyStore::default();
         let exe = PathBuf::from(r"C:\Program Files\MicToggle\mic-toggle.exe");
         let other_exe = PathBuf::from(r"C:\Old\mic-toggle.exe");
 
+        // Pre-existing legacy Run value with stale flags must NOT look enabled
+        store.value = Some(r#""C:\Program Files\MicToggle\mic-toggle.exe" --no-sound --all-mics"#.to_string());
+        assert!(!autostart_matches_expected(&store, &exe, None));
+
         apply_autostart(&mut store, true, &exe, None).unwrap();
-        assert!(autostart_matches_exe(&store, &exe));
-        assert!(!autostart_matches_exe(&store, &other_exe));
-        assert_eq!(
-            store.value.as_deref(),
-            Some(r#""C:\Program Files\MicToggle\mic-toggle.exe""#)
-        );
+        assert!(autostart_matches_expected(&store, &exe, None));
+        assert!(!autostart_matches_expected(&store, &other_exe, None));
 
+        // Mismatched custom --config path does not falsely report enabled
         let custom = PathBuf::from(r"C:\My Configs\mic.ini");
-        apply_autostart(&mut store, true, &exe, Some(&custom)).unwrap();
-        assert_eq!(
-            store.value.as_deref(),
-            Some(r#""C:\Program Files\MicToggle\mic-toggle.exe" --config "C:\My Configs\mic.ini""#)
-        );
+        assert!(!autostart_matches_expected(&store, &exe, Some(&custom)));
 
-        apply_autostart(&mut store, false, &exe, None).unwrap();
-        assert!(!autostart_matches_exe(&store, &exe));
+        apply_autostart(&mut store, true, &exe, Some(&custom)).unwrap();
+        assert!(autostart_matches_expected(&store, &exe, Some(&custom)));
+        assert!(!autostart_matches_expected(&store, &exe, None));
+
+        apply_autostart(&mut store, false, &exe, Some(&custom)).unwrap();
+        assert!(!autostart_matches_expected(&store, &exe, Some(&custom)));
 
         let mut fail_store = FakeRunKeyStore {
             value: None,

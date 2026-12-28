@@ -10,10 +10,10 @@ Press **Shift+Z** anywhere to instantly turn your microphone(s) ON or OFF.
   - **Mute All Microphones is enabled by default** so every active capture device stays muted/unmuted in sync (switchable to default capture device(s) only via the tray menu or `--default-mic`).
   - Subscribes to Windows `IMMNotificationClient` and `IAudioEndpointVolumeCallback` events (filtering self-echoes via `APP_EVENT_CONTEXT`) — automatically handles unplugging/replugging headsets, Bluetooth switches, default device changes, and external mute toggles.
 - **Persistent `config.ini`**:
-  - Automatically saves settings in `%APPDATA%\MicToggle\config.ini` whenever you toggle options in the tray menu (`Mute All Microphones`, `Sound Feedback`, and custom `hotkey`).
+  - Automatically saves `Mute All Microphones` and `Sound Feedback` in `%APPDATA%\MicToggle\config.ini` whenever you toggle them in the tray menu, and loads any custom `hotkey` you edit in `config.ini`.
   - `Pause Hotkey` is intentionally transient so `Shift+Z` is always active after a restart.
-  - Explicit CLI flags override saved settings for that single run without overwriting `config.ini`.
-- **Strict single-instance lock**: uses a Medium-IL Windows Private Namespace + named mutex (`MicToggleShiftZNS\SingleInstance`) so launching `mic-toggle.exe` more than once exits quietly and sandboxed Low-IL processes cannot squat the lock.
+  - Explicit CLI flags override saved settings for that single run without overwriting `config.ini` (even if you toggle another setting in the tray).
+- **Strict single-instance lock**: uses a per-user, per-session, Medium-IL Windows Private Namespace (`TokenUser` SID + session ID + `WinMediumLabelSid`) so launching `mic-toggle.exe` more than once exits quietly, Low-IL processes cannot squat the lock, and other Windows users/RDP sessions remain isolated.
 - **Zero-polling, tiny footprint**: single self-contained `.exe` (~180 KB), 0% idle CPU, zero background worker threads, no external runtime or assets.
 - **Native system tray icon & soft audio chime**:
   - Green mic = **ON (Live)**, Red slashed mic = **MUTED**, Gray = **No device**.

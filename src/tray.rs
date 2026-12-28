@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::audio::{AudioEvent, MicController, MicScope, MicState, MicStatus};
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, ConfigPatch, ConfigSource};
 use crate::hotkey::{Hotkey, RegisteredHotkey};
 use crate::icon::TrayIcons;
 use crate::sound::{Cue, SoundPlayer};
@@ -91,7 +90,7 @@ enum TrayEffect {
     UnregisterHotkey,
     RegisterHotkey(Hotkey),
     SetAudioScope(MicScope),
-    SaveConfig(AppConfig),
+    PatchConfig(ConfigPatch),
     SetAutostart(bool),
     ShowError(String),
     Quit,
@@ -196,7 +195,9 @@ impl TrayController {
             }
             MenuCommand::ToggleSound => {
                 self.config.sound_enabled = !self.config.sound_enabled;
-                vec![TrayEffect::SaveConfig(self.config.clone())]
+                vec![TrayEffect::PatchConfig(ConfigPatch::SoundEnabled(
+                    self.config.sound_enabled,
+                ))]
             }
             MenuCommand::ToggleAllMics => {
                 self.config.scope = match self.config.scope {
@@ -205,7 +206,7 @@ impl TrayController {
                 };
                 vec![
                     TrayEffect::SetAudioScope(self.config.scope),
-                    TrayEffect::SaveConfig(self.config.clone()),
+                    TrayEffect::PatchConfig(ConfigPatch::Scope(self.config.scope)),
                 ]
             }
             MenuCommand::ToggleAutostart => vec![TrayEffect::SetAutostart(!self.autostart_enabled)],
@@ -272,8 +273,7 @@ impl Drop for OwnedWindow {
 
 struct Win32Resources {
     hwnd: HWND,
-    config_path: PathBuf,
-    custom_config: bool,
+    config_source: ConfigSource,
     hotkey_guard: Option<RegisteredHotkey>,
     mic: MicController,
     icons: TrayIcons,
@@ -287,8 +287,8 @@ thread_local! {
     static RESOURCES: RefCell<Option<Win32Resources>> = const { RefCell::new(None) };
 }
 
-pub fn run(config: AppConfig, config_path: PathBuf, custom_config: bool) -> windows::core::Result<()> {
-    config::ensure_config_exists(&config_path);
+pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Result<()> {
+    config::ensure_config_exists(config_source.path());
 
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
@@ -367,14 +367,16 @@ pub fn run(config: AppConfig, config_path: PathBuf, custom_config: bool) -> wind
         };
 
         let initial_status = mic.status();
-        let controller =
-            TrayController::new(config, config::is_autostart_enabled(), initial_status);
+        let controller = TrayController::new(
+            config,
+            config::is_autostart_enabled(&config_source),
+            initial_status,
+        );
         let initial_view = controller.view();
 
         let resources = Win32Resources {
             hwnd: owned_window.release(),
-            config_path,
-            custom_config,
+            config_source,
             hotkey_guard: Some(hotkey_guard),
             mic,
             icons,
@@ -507,24 +509,26 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                         effects.extend(next);
                     }
                 }
-                TrayEffect::SaveConfig(cfg) => {
-                    let save_res = with_resources(|res| config::save_config(&res.config_path, &cfg));
-                    if let Some(Err(err)) = save_res {
+                TrayEffect::PatchConfig(patch) => {
+                    let save_res = with_resources(|res| {
+                        let path = res.config_source.path();
+                        config::apply_config_patch(path, patch).map_err(|err| (path.display().to_string(), err))
+                    });
+                    if let Some(Err((path_str, err))) = save_res {
                         effects.push(TrayEffect::ShowError(format!(
-                            "Could not save settings to config.ini:\n\n{err}"
+                            "Could not save settings to '{path_str}':\n\n{err}"
                         )));
                     }
                 }
                 TrayEffect::SetAutostart(enable) => {
-                    let custom_path = with_resources(|res| {
-                        res.custom_config.then(|| res.config_path.clone())
-                    })
-                    .flatten();
-                    let res = config::set_autostart_enabled(enable, custom_path.as_deref());
-                    if let Some(next) =
-                        with_controller(|ctrl| ctrl.on_autostart_result(enable, res))
-                    {
-                        effects.extend(next);
+                    let source = with_resources(|res| res.config_source.clone());
+                    if let Some(source) = source {
+                        let res = config::set_autostart_enabled(enable, &source);
+                        if let Some(next) =
+                            with_controller(|ctrl| ctrl.on_autostart_result(enable, res))
+                        {
+                            effects.extend(next);
+                        }
                     }
                 }
                 TrayEffect::ShowError(msg) => {
@@ -551,7 +555,8 @@ fn show_context_menu() {
 
     // Refresh live autostart flag and audio status, build the menu model, then release
     // all RefCell borrows before entering TrackPopupMenu's nested modal message loop.
-    let live_autostart = config::is_autostart_enabled();
+    let live_autostart = with_resources(|res| config::is_autostart_enabled(&res.config_source))
+        .unwrap_or(false);
     let live_status = with_resources(|res| res.mic.status());
     let hwnd = with_resources(|res| res.hwnd);
 
@@ -806,18 +811,14 @@ mod tests {
     }
 
     #[test]
-    fn toggling_sound_or_scope_persists_to_config_ini_and_pause_does_not() {
+    fn toggling_sound_or_scope_patches_only_changed_field_and_pause_does_not_save() {
         let mut ctrl = TrayController::new(AppConfig::default(), false, live_status("Mic", 1));
         assert!(ctrl.menu_model().all_mics);
 
         let sound_effects = ctrl.on_menu_command(MenuCommand::ToggleSound);
         assert_eq!(
             sound_effects,
-            vec![TrayEffect::SaveConfig(AppConfig {
-                hotkey: Hotkey::DEFAULT,
-                sound_enabled: false,
-                scope: MicScope::AllActiveDevices,
-            })]
+            vec![TrayEffect::PatchConfig(ConfigPatch::SoundEnabled(false))]
         );
 
         // Chime no longer fires while sound is off
@@ -828,16 +829,12 @@ mod tests {
         assert_eq!(scope_effects[0], TrayEffect::SetAudioScope(MicScope::DefaultDevices));
         assert_eq!(
             scope_effects[1],
-            TrayEffect::SaveConfig(AppConfig {
-                hotkey: Hotkey::DEFAULT,
-                sound_enabled: false,
-                scope: MicScope::DefaultDevices,
-            })
+            TrayEffect::PatchConfig(ConfigPatch::Scope(MicScope::DefaultDevices))
         );
 
-        // Pausing hotkey is transient and must NOT write config.ini
+        // Pausing hotkey is transient and must NOT patch config.ini
         let pause_effects = ctrl.on_menu_command(MenuCommand::PauseHotkey);
-        assert!(!pause_effects.iter().any(|e| matches!(e, TrayEffect::SaveConfig(_))));
+        assert!(!pause_effects.iter().any(|e| matches!(e, TrayEffect::PatchConfig(_))));
     }
 
     #[test]

@@ -31,21 +31,21 @@
 ### S1 Process Startup & Single-Instance Lock
 - paths: `src/main.rs`
 - reached by: P1, P2, P3
-- input: `std::env::args()`, Windows session namespace state, COM initialization state.
+- input: `std::env::args()`, Windows session/user token, private namespace state, COM initialization state.
 - invariants:
-  - I1 Single-instance lock uses a session-scoped private namespace bound to `WinAuthenticatedUserSid` and `WinMediumLabelSid` plus an exclusive named mutex (`MicToggleShiftZNS\SingleInstance`) inside it so Low-IL processes (`P1`) cannot squat it and duplicate launches exit cleanly. Enforced: `src/main.rs` `InstanceLock::acquire`.
+  - I1 Single-instance lock uses a per-user, per-session private namespace bound to the current process `TokenUser` SID, session ID (`TokenSessionId`), and `WinMediumLabelSid` so Low-IL processes (`P1`) cannot squat it, other users/sessions cannot collide with it, and duplicate launches exit cleanly. Enforced: `src/main.rs` `InstanceLock::acquire`, `query_current_user_and_session`.
   - I2 Non-`ERROR_ALREADY_EXISTS` lock failures return `Err` and display an error dialog rather than exiting silently with success. Enforced: `src/main.rs` `InstanceLock::acquire`, `main`.
-- sinks: `CreatePrivateNamespaceW`, `CreateMutexW`, `CoInitializeEx`, process exit status.
+- sinks: `OpenProcessToken`, `GetTokenInformation`, `CreatePrivateNamespaceW`, `CoInitializeEx`, process exit status.
 
 ### S2 CLI Parsing, `config.ini` & Windows Run Autostart Persistence
 - paths: `src/config.rs`, `src/hotkey.rs`
 - reached by: P2, P3
-- input: CLI `argv`, `%APPDATA%\MicToggle\config.ini` (or `--config <PATH>`), `std::env::current_exe()`, existing `HKCU\...\Run` `MicToggleShiftZ` string value.
+- input: CLI `argv`, `%APPDATA%\MicToggle\config.ini` (or validated local `--config <PATH>`), `std::env::current_exe()`, existing `HKCU\...\Run` `MicToggleShiftZ` string value.
 - invariants:
-  - I3 CLI parser rejects unknown arguments, conflicting flags (`--sound`/`--no-sound`, `--all-mics`/`--default-mic`, multiple modes), tray-only flags in oneshot modes, malformed `+` hotkey strings, and modifier-less ordinary typing keys. Enforced: `src/config.rs` `parse_args_with_loader`, `src/hotkey.rs` `Hotkey::parse`.
-  - I4 `config.ini` parsing ignores unknown/malformed keys safely (falling back to defaults), and writes use a sibling temp file + atomic rename fallback without persisting raw `argv`. Enforced: `src/config.rs` `AppConfig::from_ini`, `save_config`.
-  - I5 Autostart persistence quotes `current_exe()` (and optional custom `--config` path) using `CommandLineToArgvW` escaping rules, verifies `current_exe()` match on read, and propagates errors to the UI. Enforced: `src/config.rs` `AppConfig::format_run_command`, `quote_windows_arg`, `autostart_matches_exe`, `WindowsRunKeyStore`.
-- sinks: `std::fs::write`, `std::fs::rename`, `RegCreateKeyExW`, `RegSetValueExW`, `RegDeleteValueW`.
+  - I3 CLI parser rejects unknown arguments, conflicting flags (`--sound`/`--no-sound`, `--all-mics`/`--default-mic`, multiple modes), tray-only flags in oneshot modes, malformed `+` hotkey strings, modifier-less ordinary typing keys, and unsafe `--config` paths (control chars, UNC, device namespace, directory paths), resolving relative paths to absolute paths. Enforced: `src/config.rs` `parse_args_with_loader`, `validate_custom_config_path`, `src/hotkey.rs` `Hotkey::parse`.
+  - I4 `config.ini` reads verify regular-file metadata and cap reads at 64 KiB, strip UTF-8 BOM, fall back to defaults on invalid entries, create initial defaults atomically via `create_new`, and patch only toggled tray fields via a unique `create_new` sibling temp file + atomic `fs::rename` (never leaking per-run CLI overrides or falling back to non-atomic writes). Enforced: `src/config.rs` `load_config`, `ensure_config_exists`, `apply_config_patch`, `save_config`.
+  - I5 Autostart quotes `current_exe()` (and optional validated absolute `--config` path) using `CommandLineToArgvW` escaping rules, checks exact (case-insensitive) command match on read so stale flags are rejected, and propagates errors to the UI. Enforced: `src/config.rs` `AppConfig::format_run_command`, `quote_windows_arg`, `autostart_matches_expected`, `WindowsRunKeyStore`.
+- sinks: `std::fs::OpenOptions`, `std::fs::rename`, `RegCreateKeyExW`, `RegSetValueExW`, `RegDeleteValueW`.
 
 ### S3 System Tray, Hotkey & Window Message Loop
 - paths: `src/tray.rs`, `src/icon.rs`, `src/sound.rs`

@@ -10,16 +10,17 @@ mod tray;
 use std::process::ExitCode;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Security::{
-    CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, WinAuthenticatedUserSid, WinMediumLabelSid,
+    CreateWellKnownSid, GetTokenInformation, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    TokenSessionId, TokenUser, WinMediumLabelSid,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::{
     AddIntegrityLabelToBoundaryDescriptor, AddSIDToBoundaryDescriptor, ClosePrivateNamespace,
-    CreateBoundaryDescriptorW, CreateMutexW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor,
-    PRIVATE_NAMESPACE_FLAG_DESTROY,
+    CreateBoundaryDescriptorW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor,
+    GetCurrentProcess, OpenProcessToken, PRIVATE_NAMESPACE_FLAG_DESTROY,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::audio::{MicController, MicScope, MicState};
 use crate::config::Action;
@@ -43,13 +44,23 @@ impl Drop for ComGuard {
     }
 }
 
-/// Session-scoped, Medium-IL private namespace + mutex lock enforcing strictly one instance.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Per-user, per-session, Medium-IL private namespace lock enforcing strictly one tray instance.
 ///
-/// Using a boundary descriptor with `WinAuthenticatedUserSid` + `WinMediumLabelSid` prevents
-/// Low-Integrity sandboxed processes in the same logon session from pre-creating (squatting)
-/// the lock and causing a denial of service.
+/// Binding the boundary descriptor to the current process token's `TokenUser` SID, current
+/// Windows session ID, and `WinMediumLabelSid` prevents both:
+/// - Low-IL sandboxed processes in the same session from squatting the lock, and
+/// - Other authenticated users / RDP sessions on the same machine from colliding with it.
 struct InstanceLock {
-    mutex: HANDLE,
     namespace: HANDLE,
     boundary: HANDLE,
 }
@@ -57,26 +68,21 @@ struct InstanceLock {
 impl InstanceLock {
     fn acquire() -> windows::core::Result<Option<Self>> {
         unsafe {
+            let (user_sid_buf, session_id) = query_current_user_and_session()?;
+            let user_sid = (*user_sid_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+
+            let boundary_name: Vec<u16> = format!("MicToggleShiftZ_Boundary_S{session_id}")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
             let mut boundary =
-                CreateBoundaryDescriptorW(w!("MicToggleShiftZ_Boundary"), 0);
+                CreateBoundaryDescriptorW(PCWSTR(boundary_name.as_ptr()), 0);
             if boundary.is_invalid() {
                 return Err(windows::core::Error::from_thread());
             }
 
-            let mut auth_sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
-            let mut auth_sid_len = SECURITY_MAX_SID_SIZE;
-            let auth_sid = PSID(auth_sid_buf.as_mut_ptr().cast::<core::ffi::c_void>());
-            if let Err(err) = CreateWellKnownSid(
-                WinAuthenticatedUserSid,
-                None,
-                Some(auth_sid),
-                &raw mut auth_sid_len,
-            ) {
-                DeleteBoundaryDescriptor(boundary);
-                return Err(err);
-            }
-
-            if let Err(err) = AddSIDToBoundaryDescriptor(&raw mut boundary, auth_sid) {
+            if let Err(err) = AddSIDToBoundaryDescriptor(&raw mut boundary, user_sid) {
                 DeleteBoundaryDescriptor(boundary);
                 return Err(err);
             }
@@ -110,24 +116,7 @@ impl InstanceLock {
                 return Err(windows::core::Error::from_hresult(last_err.to_hresult()));
             }
 
-            let mutex = match CreateMutexW(None, true, w!("MicToggleShiftZNS\\SingleInstance")) {
-                Ok(h) => h,
-                Err(err) => {
-                    let _ = ClosePrivateNamespace(namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
-                    DeleteBoundaryDescriptor(boundary);
-                    return Err(err);
-                }
-            };
-
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(mutex);
-                let _ = ClosePrivateNamespace(namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
-                DeleteBoundaryDescriptor(boundary);
-                return Ok(None);
-            }
-
             Ok(Some(Self {
-                mutex,
                 namespace,
                 boundary,
             }))
@@ -138,10 +127,46 @@ impl InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         unsafe {
-            let _ = CloseHandle(self.mutex);
             let _ = ClosePrivateNamespace(self.namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
             DeleteBoundaryDescriptor(self.boundary);
         }
+    }
+}
+
+/// Queries the current process token for its 8-byte-aligned `TOKEN_USER` buffer (holding the
+/// user SID) and Windows session ID.
+fn query_current_user_and_session() -> windows::core::Result<(Vec<u64>, u32)> {
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token)?;
+        let token = OwnedHandle(raw_token);
+
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &raw mut needed);
+        if needed == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut user_buf = vec![0u64; word_count];
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(user_buf.as_mut_ptr().cast::<core::ffi::c_void>()),
+            (word_count * std::mem::size_of::<u64>()) as u32,
+            &raw mut needed,
+        )?;
+
+        let mut session_id = 0u32;
+        let mut session_len = std::mem::size_of::<u32>() as u32;
+        GetTokenInformation(
+            token.0,
+            TokenSessionId,
+            Some((&raw mut session_id).cast::<core::ffi::c_void>()),
+            session_len,
+            &raw mut session_len,
+        )?;
+
+        Ok((user_buf, session_id))
     }
 }
 
@@ -177,12 +202,11 @@ fn main() -> ExitCode {
         }
         Action::RunTray {
             config,
-            config_path,
-            custom_config,
+            config_source,
         } => {
             let _lock = match InstanceLock::acquire() {
                 Ok(Some(lock)) => lock,
-                Ok(None) => return ExitCode::SUCCESS, // Already running in the system tray.
+                Ok(None) => return ExitCode::SUCCESS, // Already running in this user session.
                 Err(err) => {
                     tray::show_error_dialog(
                         "Mic Toggle",
@@ -195,7 +219,7 @@ fn main() -> ExitCode {
                 tray::show_error_dialog("Mic Toggle", "Failed to initialize Windows COM audio.");
                 return ExitCode::FAILURE;
             };
-            match tray::run(config, config_path, custom_config) {
+            match tray::run(config, config_source) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             }
@@ -255,7 +279,7 @@ fn print_help() {
            --no-sound        Disable mute/unmute audio chime for this run\n\
            --all-mics        Control all active microphones for this run (default)\n\
            --default-mic     Control only default capture device(s) for this run\n\
-           --config <PATH>   Use a custom config.ini file path\n\
+           --config <PATH>   Use a custom local config.ini file path\n\
            --status          Print current microphone mute status and exit\n\
            --toggle          Toggle microphone mute once and exit\n\
            --mute            Mute microphone and exit\n\
