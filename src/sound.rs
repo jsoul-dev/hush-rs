@@ -1,54 +1,98 @@
 use std::f32::consts::TAU;
-use std::sync::mpsc::{self, SyncSender};
-use std::thread;
-use std::time::Duration;
-use windows::Win32::Media::Audio::{
-    CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
-    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
-};
-use windows::Win32::Media::MMSYSERR_NOERROR;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::core::PCWSTR;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
     Unmuted,
     Muted,
 }
 
-/// Non-blocking soft audio cue player backed by a single lightweight worker thread.
+const SAMPLE_RATE: u32 = 22_050;
+
+/// Non-blocking soft audio cue player using Win32 `PlaySoundW(SND_MEMORY | SND_ASYNC)`.
+///
+/// Both WAV payloads live in heap-allocated `Box<[u16]>` buffers (2-byte aligned for `PCWSTR`
+/// and pinned at stable heap addresses even if `SoundPlayer` moves). `Drop` stops playback
+/// synchronously before freeing the buffers.
 pub struct SoundPlayer {
-    tx: SyncSender<Cue>,
+    unmute_wav: Box<[u16]>,
+    mute_wav: Box<[u16]>,
 }
 
 impl SoundPlayer {
+    #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Cue>(4);
-        let _ = thread::Builder::new()
-            .name("mic-cue".to_string())
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                let mut unmute_pcm = synthesize_chime(&[(620.0, 42), (880.0, 58)], 0.14);
-                let mut mute_pcm = synthesize_chime(&[(660.0, 42), (440.0, 58)], 0.14);
-
-                while let Ok(mut latest) = rx.recv() {
-                    // Drain any queued cues so rapid toggles only play the latest state.
-                    while let Ok(newer) = rx.try_recv() {
-                        latest = newer;
-                    }
-                    match latest {
-                        Cue::Unmuted => play_pcm(&mut unmute_pcm),
-                        Cue::Muted => play_pcm(&mut mute_pcm),
-                    }
-                }
-            });
-        Self { tx }
+        Self {
+            unmute_wav: build_wav_words(&[(620.0, 42), (880.0, 58)], 0.14),
+            mute_wav: build_wav_words(&[(660.0, 42), (440.0, 58)], 0.14),
+        }
     }
 
+    /// Plays the cue asynchronously, preempting any currently playing cue so rapid
+    /// toggles always reflect the latest mute state.
     pub fn play(&self, cue: Cue) {
-        let _ = self.tx.try_send(cue);
+        let wav = match cue {
+            Cue::Unmuted => &self.unmute_wav,
+            Cue::Muted => &self.mute_wav,
+        };
+        unsafe {
+            // `SND_MEMORY` treats `pszSound` as an opaque pointer to an in-memory RIFF WAVE image.
+            let _ = PlaySoundW(
+                PCWSTR(wav.as_ptr()),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+        }
     }
 }
 
-const SAMPLE_RATE: u32 = 22_050;
+impl Drop for SoundPlayer {
+    fn drop(&mut self) {
+        unsafe {
+            // Stop any active async playback before `unmute_wav` / `mute_wav` are freed.
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_NODEFAULT);
+        }
+    }
+}
+
+fn build_wav_words(notes: &[(f32, u32)], volume: f32) -> Box<[u16]> {
+    let bytes = build_wav(notes, volume);
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    debug_assert!(remainder.is_empty());
+    chunks
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect::<Vec<u16>>()
+        .into_boxed_slice()
+}
+
+fn build_wav(notes: &[(f32, u32)], volume: f32) -> Vec<u8> {
+    let pcm = synthesize_chime(notes, volume);
+    let data_bytes = (pcm.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+
+    wav
+}
 
 fn synthesize_chime(notes: &[(f32, u32)], volume: f32) -> Vec<i16> {
     let total_samples: usize = notes
@@ -69,63 +113,32 @@ fn synthesize_chime(notes: &[(f32, u32)], volume: f32) -> Vec<i16> {
             } else {
                 1.0
             };
-            // Smooth Hann-like edge shaping to avoid any click/pop.
+            // Smooth Hermite envelope prevents clicks/pops at note edges.
             let smooth_env = env * env * (3.0 - 2.0 * env);
             let sample = (TAU * freq * t).sin() * volume * smooth_env;
-            pcm.push((sample * i16::MAX as f32) as i16);
+            pcm.push((sample * f32::from(i16::MAX)) as i16);
         }
     }
 
     pcm
 }
 
-fn play_pcm(pcm: &mut [i16]) {
-    if pcm.is_empty() {
-        return;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let format = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
-        nChannels: 1,
-        nSamplesPerSec: SAMPLE_RATE,
-        nAvgBytesPerSec: SAMPLE_RATE * 2,
-        nBlockAlign: 2,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
+    #[test]
+    fn generates_valid_riff_wave_headers() {
+        let wav = build_wav(&[(620.0, 42), (880.0, 58)], 0.14);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
 
-    unsafe {
-        let mut hwo = HWAVEOUT::default();
-        let res = waveOutOpen(
-            Some(&mut hwo),
-            WAVE_MAPPER,
-            &format,
-            None,
-            None,
-            CALLBACK_NULL,
-        );
-        if res != MMSYSERR_NOERROR {
-            return;
-        }
-
-        let mut hdr = WAVEHDR {
-            lpData: windows::core::PSTR(pcm.as_mut_ptr() as *mut u8),
-            dwBufferLength: std::mem::size_of_val(pcm) as u32,
-            ..Default::default()
-        };
-
-        let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
-        if waveOutPrepareHeader(hwo, &mut hdr, hdr_size) == MMSYSERR_NOERROR {
-            if waveOutWrite(hwo, &mut hdr, hdr_size) == MMSYSERR_NOERROR {
-                let mut waited_ms = 0u32;
-                while (hdr.dwFlags & WHDR_DONE) == 0 && waited_ms < 250 {
-                    thread::sleep(Duration::from_millis(5));
-                    waited_ms += 5;
-                }
-            }
-            let _ = waveOutUnprepareHeader(hwo, &mut hdr, hdr_size);
-        }
-
-        let _ = waveOutClose(hwo);
+        let riff_size = u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize;
+        let data_size = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, wav.len());
+        assert_eq!(data_size + 44, wav.len());
+        assert!(data_size > 0);
     }
 }
