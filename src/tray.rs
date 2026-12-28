@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -90,7 +91,8 @@ enum TrayEffect {
     UnregisterHotkey,
     RegisterHotkey(Hotkey),
     SetAudioScope(MicScope),
-    SyncAutostart { enable: bool, config: AppConfig },
+    SaveConfig(AppConfig),
+    SetAutostart(bool),
     ShowError(String),
     Quit,
 }
@@ -194,36 +196,19 @@ impl TrayController {
             }
             MenuCommand::ToggleSound => {
                 self.config.sound_enabled = !self.config.sound_enabled;
-                let mut effects = Vec::new();
-                if self.autostart_enabled {
-                    effects.push(TrayEffect::SyncAutostart {
-                        enable: true,
-                        config: self.config.clone(),
-                    });
-                }
-                effects
+                vec![TrayEffect::SaveConfig(self.config.clone())]
             }
             MenuCommand::ToggleAllMics => {
                 self.config.scope = match self.config.scope {
                     MicScope::DefaultDevices => MicScope::AllActiveDevices,
                     MicScope::AllActiveDevices => MicScope::DefaultDevices,
                 };
-                let mut effects = vec![TrayEffect::SetAudioScope(self.config.scope)];
-                if self.autostart_enabled {
-                    effects.push(TrayEffect::SyncAutostart {
-                        enable: true,
-                        config: self.config.clone(),
-                    });
-                }
-                effects
+                vec![
+                    TrayEffect::SetAudioScope(self.config.scope),
+                    TrayEffect::SaveConfig(self.config.clone()),
+                ]
             }
-            MenuCommand::ToggleAutostart => {
-                let target = !self.autostart_enabled;
-                vec![TrayEffect::SyncAutostart {
-                    enable: target,
-                    config: self.config.clone(),
-                }]
-            }
+            MenuCommand::ToggleAutostart => vec![TrayEffect::SetAutostart(!self.autostart_enabled)],
             MenuCommand::Exit => vec![TrayEffect::Quit],
         }
     }
@@ -287,6 +272,8 @@ impl Drop for OwnedWindow {
 
 struct Win32Resources {
     hwnd: HWND,
+    config_path: PathBuf,
+    custom_config: bool,
     hotkey_guard: Option<RegisteredHotkey>,
     mic: MicController,
     icons: TrayIcons,
@@ -300,7 +287,9 @@ thread_local! {
     static RESOURCES: RefCell<Option<Win32Resources>> = const { RefCell::new(None) };
 }
 
-pub fn run(config: AppConfig) -> windows::core::Result<()> {
+pub fn run(config: AppConfig, config_path: PathBuf, custom_config: bool) -> windows::core::Result<()> {
+    config::ensure_config_exists(&config_path);
+
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
         let hinstance: HINSTANCE = hmodule.into();
@@ -384,6 +373,8 @@ pub fn run(config: AppConfig) -> windows::core::Result<()> {
 
         let resources = Win32Resources {
             hwnd: owned_window.release(),
+            config_path,
+            custom_config,
             hotkey_guard: Some(hotkey_guard),
             mic,
             icons,
@@ -516,8 +507,20 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                         effects.extend(next);
                     }
                 }
-                TrayEffect::SyncAutostart { enable, config } => {
-                    let res = config::set_autostart_enabled(enable, &config);
+                TrayEffect::SaveConfig(cfg) => {
+                    let save_res = with_resources(|res| config::save_config(&res.config_path, &cfg));
+                    if let Some(Err(err)) = save_res {
+                        effects.push(TrayEffect::ShowError(format!(
+                            "Could not save settings to config.ini:\n\n{err}"
+                        )));
+                    }
+                }
+                TrayEffect::SetAutostart(enable) => {
+                    let custom_path = with_resources(|res| {
+                        res.custom_config.then(|| res.config_path.clone())
+                    })
+                    .flatten();
+                    let res = config::set_autostart_enabled(enable, custom_path.as_deref());
                     if let Some(next) =
                         with_controller(|ctrl| ctrl.on_autostart_result(enable, res))
                     {
@@ -803,39 +806,38 @@ mod tests {
     }
 
     #[test]
-    fn toggling_sound_or_scope_syncs_autostart_when_enabled() {
-        let mut ctrl = TrayController::new(AppConfig::default(), true, live_status("Mic", 1));
+    fn toggling_sound_or_scope_persists_to_config_ini_and_pause_does_not() {
+        let mut ctrl = TrayController::new(AppConfig::default(), false, live_status("Mic", 1));
+        assert!(ctrl.menu_model().all_mics);
 
         let sound_effects = ctrl.on_menu_command(MenuCommand::ToggleSound);
         assert_eq!(
             sound_effects,
-            vec![TrayEffect::SyncAutostart {
-                enable: true,
-                config: AppConfig {
-                    hotkey: Hotkey::DEFAULT,
-                    sound_enabled: false,
-                    scope: MicScope::DefaultDevices,
-                },
-            }]
+            vec![TrayEffect::SaveConfig(AppConfig {
+                hotkey: Hotkey::DEFAULT,
+                sound_enabled: false,
+                scope: MicScope::AllActiveDevices,
+            })]
         );
 
-        // Chime no longer fires while muted sound is off
+        // Chime no longer fires while sound is off
         let toggle_effects = ctrl.on_toggle_completed(muted_status("Mic", 1));
         assert_eq!(toggle_effects.len(), 1);
 
         let scope_effects = ctrl.on_menu_command(MenuCommand::ToggleAllMics);
-        assert_eq!(scope_effects[0], TrayEffect::SetAudioScope(MicScope::AllActiveDevices));
+        assert_eq!(scope_effects[0], TrayEffect::SetAudioScope(MicScope::DefaultDevices));
         assert_eq!(
             scope_effects[1],
-            TrayEffect::SyncAutostart {
-                enable: true,
-                config: AppConfig {
-                    hotkey: Hotkey::DEFAULT,
-                    sound_enabled: false,
-                    scope: MicScope::AllActiveDevices,
-                },
-            }
+            TrayEffect::SaveConfig(AppConfig {
+                hotkey: Hotkey::DEFAULT,
+                sound_enabled: false,
+                scope: MicScope::DefaultDevices,
+            })
         );
+
+        // Pausing hotkey is transient and must NOT write config.ini
+        let pause_effects = ctrl.on_menu_command(MenuCommand::PauseHotkey);
+        assert!(!pause_effects.iter().any(|e| matches!(e, TrayEffect::SaveConfig(_))));
     }
 
     #[test]

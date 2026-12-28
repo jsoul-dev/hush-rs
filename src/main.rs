@@ -8,15 +8,15 @@ mod sound;
 mod tray;
 
 use std::process::ExitCode;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Security::{
     CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, WinAuthenticatedUserSid, WinMediumLabelSid,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::{
-    AddIntegrityLabelToBoundaryDescriptor, AddSIDToBoundaryDescriptor, CreateBoundaryDescriptorW,
-    CreatePrivateNamespaceW, ClosePrivateNamespace, DeleteBoundaryDescriptor,
+    AddIntegrityLabelToBoundaryDescriptor, AddSIDToBoundaryDescriptor, ClosePrivateNamespace,
+    CreateBoundaryDescriptorW, CreateMutexW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor,
     PRIVATE_NAMESPACE_FLAG_DESTROY,
 };
 use windows::core::w;
@@ -43,12 +43,13 @@ impl Drop for ComGuard {
     }
 }
 
-/// Session-scoped, Medium-IL private namespace lock.
+/// Session-scoped, Medium-IL private namespace + mutex lock enforcing strictly one instance.
 ///
 /// Using a boundary descriptor with `WinAuthenticatedUserSid` + `WinMediumLabelSid` prevents
 /// Low-Integrity sandboxed processes in the same logon session from pre-creating (squatting)
 /// the lock and causing a denial of service.
 struct InstanceLock {
+    mutex: HANDLE,
     namespace: HANDLE,
     boundary: HANDLE,
 }
@@ -109,7 +110,24 @@ impl InstanceLock {
                 return Err(windows::core::Error::from_hresult(last_err.to_hresult()));
             }
 
+            let mutex = match CreateMutexW(None, true, w!("MicToggleShiftZNS\\SingleInstance")) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = ClosePrivateNamespace(namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
+                    DeleteBoundaryDescriptor(boundary);
+                    return Err(err);
+                }
+            };
+
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(mutex);
+                let _ = ClosePrivateNamespace(namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
+                DeleteBoundaryDescriptor(boundary);
+                return Ok(None);
+            }
+
             Ok(Some(Self {
+                mutex,
                 namespace,
                 boundary,
             }))
@@ -120,6 +138,7 @@ impl InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         unsafe {
+            let _ = CloseHandle(self.mutex);
             let _ = ClosePrivateNamespace(self.namespace, PRIVATE_NAMESPACE_FLAG_DESTROY);
             DeleteBoundaryDescriptor(self.boundary);
         }
@@ -156,7 +175,11 @@ fn main() -> ExitCode {
             attach_parent_console();
             run_oneshot(scope, |mic| mic.set_muted(muted))
         }
-        Action::RunTray(app_config) => {
+        Action::RunTray {
+            config,
+            config_path,
+            custom_config,
+        } => {
             let _lock = match InstanceLock::acquire() {
                 Ok(Some(lock)) => lock,
                 Ok(None) => return ExitCode::SUCCESS, // Already running in the system tray.
@@ -172,7 +195,7 @@ fn main() -> ExitCode {
                 tray::show_error_dialog("Mic Toggle", "Failed to initialize Windows COM audio.");
                 return ExitCode::FAILURE;
             };
-            match tray::run(app_config) {
+            match tray::run(config, config_path, custom_config) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             }
@@ -223,12 +246,16 @@ fn print_help() {
          USAGE:\n\
            mic-toggle.exe [OPTIONS]\n\
          \n\
-         Default (no flags): runs silently in the system tray using Shift+Z to toggle.\n\
+         Default (no flags): runs silently in the system tray (single instance) using Shift+Z.\n\
+         Settings are saved in %APPDATA%\\MicToggle\\config.ini (Mute All Microphones is ON by default).\n\
          \n\
          OPTIONS:\n\
-           --hotkey <KEYS>   Custom global hotkey (default: shift+z)\n\
-           --no-sound        Disable mute/unmute audio feedback chime\n\
-           --all-mics        Control all active microphones instead of default(s)\n\
+           --hotkey <KEYS>   Override global hotkey for this run (default: shift+z)\n\
+           --sound           Enable mute/unmute audio chime for this run\n\
+           --no-sound        Disable mute/unmute audio chime for this run\n\
+           --all-mics        Control all active microphones for this run (default)\n\
+           --default-mic     Control only default capture device(s) for this run\n\
+           --config <PATH>   Use a custom config.ini file path\n\
            --status          Print current microphone mute status and exit\n\
            --toggle          Toggle microphone mute once and exit\n\
            --mute            Mute microphone and exit\n\

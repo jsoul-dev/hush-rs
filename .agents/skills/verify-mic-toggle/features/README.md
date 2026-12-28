@@ -24,6 +24,6 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Features
 
-- [CLI microphone control](./cli-control.md) covers `--status`, `--mute`, `--unmute`, `--toggle`, `--all-mics`, and invalid flag rejection.
-- [System tray interaction](./tray-interaction.md) covers left-click mute toggle and right-click context menu stability.
-- [Single-instance lock and graceful shutdown](./single-instance-and-shutdown.md) covers Medium-IL private namespace deduplication and clean `WM_DESTROY` exit.
+- [CLI microphone control](./cli-control.md) covers `--status`, `--mute`, `--unmute`, `--toggle`, `--all-mics`, `--default-mic`, and invalid flag rejection.
+- [System tray interaction](./tray-interaction.md) covers left-click mute toggle, right-click context menu stability, and default `config.ini` creation (`mute_all_mics = true`).
+- [Single-instance lock and graceful shutdown](./single-instance-and-shutdown.md) covers Medium-IL private namespace + mutex deduplication and clean `WM_DESTROY` exit.

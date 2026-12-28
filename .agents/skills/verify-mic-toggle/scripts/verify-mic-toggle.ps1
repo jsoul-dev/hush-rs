@@ -11,6 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $ScratchDir = Join-Path $env:TEMP "mic-toggle-verify"
 $PidFile = Join-Path $ScratchDir "instance.pid"
+$TestConfigFile = Join-Path $ScratchDir "test-config.ini"
 New-Item -ItemType Directory -Force -Path $ScratchDir | Out-Null
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 
@@ -104,7 +105,7 @@ switch ($Action) {
             exit 0
         }
 
-        $proc = Start-Process -FilePath $exe -ArgumentList "--no-sound" -PassThru
+        $proc = Start-Process -FilePath $exe -ArgumentList @("--no-sound", "--config", $TestConfigFile) -PassThru
         Set-Content -Path $PidFile -Value $proc.Id
 
         $hwnd = [IntPtr]::Zero
@@ -186,8 +187,9 @@ switch ($Action) {
             throw "Cannot drive tray: no active microphone ($($initial.Output))."
         }
 
-        # Launch fresh owned tray instance with --no-sound for quiet automated testing
-        $proc = Start-Process -FilePath $exe -ArgumentList "--no-sound" -PassThru
+        # Use isolated test-config.ini so verification never mutates %APPDATA%\MicToggle\config.ini
+        Remove-Item -Force $TestConfigFile -ErrorAction SilentlyContinue
+        $proc = Start-Process -FilePath $exe -ArgumentList @("--no-sound", "--config", $TestConfigFile) -PassThru
         Set-Content -Path $PidFile -Value $proc.Id
 
         try {
@@ -200,8 +202,16 @@ switch ($Action) {
             if ($hwnd -eq [IntPtr]::Zero) { throw "Tray window failed to initialize." }
             $log.Add("TRAY_READY: PID=$($proc.Id) HWND=$hwnd")
 
+            # Verify default config.ini auto-created with mute_all_mics = true and sound_enabled = true
+            $cfgExists = Test-Path $TestConfigFile
+            $cfgText = if ($cfgExists) { (Get-Content $TestConfigFile -Raw).Trim() } else { "<missing>" }
+            $log.Add("CONFIG_CREATED: exists=$cfgExists")
+            if (-not $cfgExists -or $cfgText -notmatch "mute_all_mics\s*=\s*true" -or $cfgText -notmatch "sound_enabled\s*=\s*true") {
+                throw "Expected default config.ini with mute_all_mics=true & sound_enabled=true, got: $cfgText"
+            }
+
             # 1. Verify single-instance lock: second launch must exit cleanly with code 0
-            $dup = Start-Process -FilePath $exe -ArgumentList "--no-sound" -PassThru
+            $dup = Start-Process -FilePath $exe -ArgumentList @("--no-sound", "--config", $TestConfigFile) -PassThru
             $dupExited = $dup.WaitForExit(3000)
             $log.Add("DUPLICATE_LAUNCH: exited=$dupExited exitCode=$($dup.ExitCode)")
             if (-not $dupExited -or $dup.ExitCode -ne 0) {
@@ -260,6 +270,7 @@ switch ($Action) {
         } else {
             Write-Host "CLEANUP: no owned verification PID recorded"
         }
+        Remove-Item -Force $TestConfigFile -ErrorAction SilentlyContinue
         Write-Host "EVIDENCE_PRESERVED: $EvidenceDir"
     }
 }
