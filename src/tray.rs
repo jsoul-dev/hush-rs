@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -13,9 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MB_ICONERROR, MB_OK, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -48,7 +49,6 @@ pub struct AppConfig {
 
 struct AppState {
     hwnd: HWND,
-    taskbar_created_msg: u32,
     hotkey: Hotkey,
     hotkey_active: bool,
     sound_enabled: bool,
@@ -57,6 +57,14 @@ struct AppState {
     icons: TrayIcons,
     sound: SoundPlayer,
 }
+
+enum CommandEffect {
+    None,
+    ShowError(String),
+    Destroy(HWND),
+}
+
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -92,6 +100,7 @@ pub fn run(config: AppConfig) -> windows::core::Result<()> {
         )?;
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
 
         if RegisterHotKey(
             Some(hwnd),
@@ -119,7 +128,6 @@ pub fn run(config: AppConfig) -> windows::core::Result<()> {
 
         let mut state = AppState {
             hwnd,
-            taskbar_created_msg,
             hotkey: config.hotkey,
             hotkey_active: true,
             sound_enabled: config.sound_enabled,
@@ -234,7 +242,8 @@ impl AppState {
         }
     }
 
-    fn toggle_hotkey_pause(&mut self) {
+    fn toggle_hotkey_pause(&mut self) -> Option<String> {
+        let mut error = None;
         unsafe {
             if self.hotkey_active {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
@@ -249,21 +258,19 @@ impl AppState {
             {
                 self.hotkey_active = true;
             } else {
-                let msg = format!(
+                error = Some(format!(
                     "Could not re-register {}. Another app may be using it.",
                     self.hotkey.display()
-                );
-                show_error_dialog("Mic Toggle", &msg);
+                ));
             }
         }
         self.update_tray_icon();
+        error
     }
 
-    fn show_context_menu(&mut self) {
+    fn build_context_menu(&mut self) -> Option<(HWND, HMENU)> {
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+            let menu = CreatePopupMenu().ok()?;
 
             let status = self.mic.status();
             let header = match (&status.device_name, status.state) {
@@ -312,29 +319,23 @@ impl AppState {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_menu_item(menu, MF_STRING, CMD_EXIT, "Quit");
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
+            Some((self.hwnd, menu))
         }
     }
 
-    fn handle_command(&mut self, cmd: usize) {
+    fn handle_command(&mut self, cmd: usize) -> CommandEffect {
         match cmd {
-            CMD_TOGGLE => self.toggle_mic(),
-            CMD_PAUSE_HOTKEY => self.toggle_hotkey_pause(),
+            CMD_TOGGLE => {
+                self.toggle_mic();
+                CommandEffect::None
+            }
+            CMD_PAUSE_HOTKEY => match self.toggle_hotkey_pause() {
+                Some(msg) => CommandEffect::ShowError(msg),
+                None => CommandEffect::None,
+            },
             CMD_SOUND => {
                 self.sound_enabled = !self.sound_enabled;
+                CommandEffect::None
             }
             CMD_ALL_MICS => {
                 let next = match self.mic.scope() {
@@ -343,16 +344,68 @@ impl AppState {
                 };
                 self.mic.set_scope(next);
                 self.update_tray_icon();
+                CommandEffect::None
             }
             CMD_AUTOSTART => {
                 let enable = !autostart::is_enabled();
                 let _ = autostart::set_enabled(enable, &self.startup_args);
+                CommandEffect::None
             }
-            CMD_EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
-            _ => {}
+            CMD_EXIT => CommandEffect::Destroy(self.hwnd),
+            _ => CommandEffect::None,
         }
+    }
+}
+
+fn dispatch_command(cmd: usize) {
+    let effect = APP.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map_or(CommandEffect::None, |state| state.handle_command(cmd))
+    });
+
+    match effect {
+        CommandEffect::None => {}
+        CommandEffect::ShowError(msg) => show_error_dialog("Mic Toggle", &msg),
+        CommandEffect::Destroy(hwnd) => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+    }
+}
+
+fn show_context_menu() {
+    // Build the menu while borrowing APP, then release the borrow BEFORE entering
+    // TrackPopupMenu's nested modal message loop to prevent RefCell re-entrancy.
+    let menu_info = APP.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|state| state.build_context_menu())
+    });
+
+    let Some((hwnd, menu)) = menu_info else {
+        return;
+    };
+
+    let selected = unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+
+    if selected != 0 {
+        dispatch_command(selected);
     }
 }
 
@@ -384,11 +437,7 @@ unsafe extern "system" fn wnd_proc(
                     });
                 }
                 WM_RBUTTONUP => {
-                    APP.with(|cell| {
-                        if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.show_context_menu();
-                        }
-                    });
+                    show_context_menu();
                 }
                 _ => {}
             }
@@ -412,12 +461,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.handle_command(cmd);
-                }
-            });
+            dispatch_command(wparam.0 & 0xFFFF);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -425,16 +469,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => {
-            let mut handled = false;
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+            if taskbar_msg != 0 && msg == taskbar_msg {
+                APP.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
                         state.add_tray_icon();
-                        handled = true;
                     }
-                }
-            });
-            if handled {
+                });
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
