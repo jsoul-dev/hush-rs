@@ -44,6 +44,7 @@ pub struct AppConfig {
     pub unmute_sound: Option<PathBuf>,
     pub scope: MicScope,
     pub osd_enabled: bool,
+    pub check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -57,6 +58,7 @@ impl Default for AppConfig {
             unmute_sound: None,
             scope: MicScope::AllActiveDevices,
             osd_enabled: true,
+            check_updates: true,
         }
     }
 }
@@ -95,7 +97,8 @@ impl AppConfig {
              mute_sound = {}\n\
              unmute_sound = {}\n\
              mute_all_mics = {}\n\
-             osd_enabled = {}\n",
+             osd_enabled = {}\n\
+             check_updates = {}\n",
             self.hotkey.to_arg(),
             self.mode.to_ini(),
             self.sound_enabled,
@@ -103,7 +106,8 @@ impl AppConfig {
             mute_sound,
             unmute_sound,
             mute_all,
-            self.osd_enabled
+            self.osd_enabled,
+            self.check_updates
         )
     }
 
@@ -176,6 +180,12 @@ impl AppConfig {
                         config.osd_enabled = b;
                     }
                 }
+                "check_updates" => {
+                    let val = strip_inline_comment(raw_val).trim();
+                    if let Some(b) = parse_bool(val) {
+                        config.check_updates = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -208,6 +218,7 @@ pub enum ConfigPatch {
     ResetSounds,
     Scope(MicScope),
     OsdEnabled(bool),
+    CheckUpdates(bool),
 }
 
 fn strip_inline_comment(raw: &str) -> &str {
@@ -333,6 +344,7 @@ pub fn apply_config_patch(path: &Path, patch: ConfigPatch) -> Result<(), String>
         }
         ConfigPatch::Scope(s) => persisted.scope = s,
         ConfigPatch::OsdEnabled(v) => persisted.osd_enabled = v,
+        ConfigPatch::CheckUpdates(v) => persisted.check_updates = v,
     }
     save_config(path, &persisted)
 }
@@ -418,6 +430,7 @@ pub enum Action {
     RunTray {
         config: AppConfig,
         config_source: ConfigSource,
+        wait_pid: Option<u32>,
     },
     Status(MicScope),
     Toggle(MicScope),
@@ -436,6 +449,8 @@ struct CliOverrides {
     unmute_sound: Option<PathBuf>,
     scope: Option<MicScope>,
     osd_enabled: Option<bool>,
+    check_updates: Option<bool>,
+    wait_pid: Option<u32>,
     config_path: Option<PathBuf>,
     tray_only_flag: Option<&'static str>,
 }
@@ -531,6 +546,35 @@ where
                 ov.osd_enabled = Some(false);
                 ov.tray_only_flag.get_or_insert("--no-osd");
             }
+            "--update-check" => {
+                if ov.check_updates == Some(false) {
+                    return Err(
+                        "conflicting flags '--no-update-check' and '--update-check'".to_string()
+                    );
+                }
+                ov.check_updates = Some(true);
+                ov.tray_only_flag.get_or_insert("--update-check");
+            }
+            "--no-update-check" => {
+                if ov.check_updates == Some(true) {
+                    return Err(
+                        "conflicting flags '--update-check' and '--no-update-check'".to_string()
+                    );
+                }
+                ov.check_updates = Some(false);
+                ov.tray_only_flag.get_or_insert("--no-update-check");
+            }
+            "--wait-update" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--wait-update requires a process ID".to_string())?;
+                let pid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --wait-update PID '{raw}'"))?;
+                ov.wait_pid = Some(pid);
+                ov.tray_only_flag.get_or_insert("--wait-update");
+            }
             "--all-mics" => {
                 if ov.scope == Some(MicScope::DefaultDevices) {
                     return Err("conflicting flags '--default-mic' and '--all-mics'".to_string());
@@ -597,6 +641,9 @@ where
     if let Some(osd) = ov.osd_enabled {
         config.osd_enabled = osd;
     }
+    if let Some(cu) = ov.check_updates {
+        config.check_updates = cu;
+    }
 
     Ok(match ov.mode {
         Some("--status") => Action::Status(config.scope),
@@ -606,6 +653,7 @@ where
         _ => Action::RunTray {
             config,
             config_source,
+            wait_pid: ov.wait_pid,
         },
     })
 }
@@ -675,6 +723,7 @@ mod tests {
         assert!(cfg.unmute_sound.is_none());
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
         assert!(cfg.osd_enabled);
+        assert!(cfg.check_updates);
     }
 
     #[test]
@@ -688,6 +737,7 @@ mod tests {
             unmute_sound: Some(PathBuf::from(r"C:\Sounds\unmute;2.wav")),
             scope: MicScope::DefaultDevices,
             osd_enabled: true,
+            check_updates: false,
         };
         let ini = original.to_ini();
         assert!(ini.contains("hotkey = ctrl+shift+backslash"));
@@ -698,6 +748,7 @@ mod tests {
         assert!(ini.contains(r"unmute_sound = C:\Sounds\unmute;2.wav"));
         assert!(ini.contains("mute_all_mics = false"));
         assert!(ini.contains("osd_enabled = true"));
+        assert!(ini.contains("check_updates = false"));
         assert_eq!(AppConfig::from_ini(&ini), original);
     }
 
@@ -736,6 +787,7 @@ mod tests {
             unmute_sound: None,
             scope: MicScope::DefaultDevices,
             osd_enabled: false,
+            check_updates: true,
         };
         let action = parse_args_with_loader(
             &[
@@ -743,6 +795,7 @@ mod tests {
                 "--sound".into(),
                 "--ptt".into(),
                 "--osd".into(),
+                "--no-update-check".into(),
                 "--volume".into(),
                 "75".into(),
             ],
@@ -763,8 +816,10 @@ mod tests {
                     unmute_sound: None,
                     scope: MicScope::AllActiveDevices,
                     osd_enabled: true,
+                    check_updates: false,
                 },
                 config_source: ConfigSource::Default(PathBuf::from("C:\\fake\\config.ini")),
+                wait_pid: None,
             }
         );
 
@@ -858,6 +913,7 @@ mod tests {
             unmute_sound: Some(PathBuf::from(r"C:\Sounds\b.wav")),
             scope: MicScope::AllActiveDevices,
             osd_enabled: false,
+            check_updates: true,
         };
         save_config(&cfg_path, &initial).unwrap();
 

@@ -2,7 +2,7 @@
 <!-- threat-model-format: 1 -->
 
 ## System
-`hush-rs` is a standalone, native Windows desktop utility written in Rust that toggles the active user's microphone mute state via a global hotkey (`Shift+Z` by default), system tray icon, or one-shot CLI flags. It runs unprivileged at Medium Integrity Level (Medium-IL) in the interactive desktop session with no network listeners, no elevated privileges, and no remote control plane. All files under `src/` ship inside `hush-rs.exe`; unit tests (`#[cfg(test)]`), documentation, and CI files do not ship.
+`hush-rs` is a standalone, native Windows desktop utility written in Rust that toggles or Push-to-Talk controls the active user's microphone mute state via a global hotkey (`Shift+Z` by default), system tray icon, or one-shot CLI flags. It runs unprivileged at Medium Integrity Level (Medium-IL) in the interactive desktop session with no network listeners, no elevated privileges, and no remote control plane. Its sole outbound network capability is an HTTPS-only GitHub Releases update check/download via Windows WinHTTP restricted to official GitHub hosts and verified by Windows CNG SHA-256 before execution. All files under `src/` ship inside `hush-rs.exe`; unit tests (`#[cfg(test)]`), documentation, installer scripts, and CI files do not ship.
 
 ## Principals
 - P1 Low-IL sandboxed local process: any untrusted or sandboxed process running at Low Integrity Level (e.g., browser renderer or AppContainer) in the same Windows logon session. Controls: shared kernel object names in `\Sessions\<id>\BaseNamedObjects`, window messages (filtered by UIPI), and files in user-writable shared folders such as `%USERPROFILE%\Downloads`. Trusted for: nothing.
@@ -66,6 +66,15 @@
   - I10 COM notification callbacks check `APP_EVENT_CONTEXT` (ignoring null pointers and self-echo events) and unregister on `Drop` only when registration succeeded. Enforced: `src/audio.rs` `VolumeCallback_Impl::OnNotify`, `WasapiBackend::new`, `WasapiEndpoint::drop`, `WasapiBackend::drop`.
   - I11 A stale or failing capture endpoint triggers re-enumeration and retry once without hiding other functioning microphones in `AllActiveDevices` mode. Enforced: `src/audio.rs` `MicControllerImpl::status`, `set_muted`, `read_status_once`.
 - sinks: `IMMDeviceEnumerator`, `IAudioEndpointVolume::SetMute`, `CoTaskMemFree`.
+
+### S5 Update Checker & Verified Self-Updater (Outbound HTTPS)
+- paths: `src/updater.rs`, `src/tray/mod.rs`
+- reached by: P3 (on startup when `check_updates = true` or via `Updates ▸ Check for Updates Now…`), remote GitHub Releases responses (`api.github.com`, `github.com`, `*.githubusercontent.com`).
+- input: GitHub Releases JSON (`tag_name`, `assets`), `SHA256SUMS.txt`, downloaded setup `.exe` or portable `.zip`.
+- invariants:
+  - I12 Every HTTP request enforces `https://` (`WINHTTP_FLAG_SECURE`), disables automatic WinHTTP redirects (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`), and validates every redirect hop against a strict GitHub host allowlist (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) with hard size caps (256 KiB JSON, 64 KiB sums, 32 MiB asset) and timeouts. Enforced: `src/updater.rs` `parse_allowed_https_url`, `https_get_bytes`, `winhttp_single_get`.
+  - I13 No downloaded installer or portable archive is executed or copied until `SHA256SUMS.txt` is fetched over HTTPS and the payload's Windows CNG (`BCrypt`) SHA-256 digest matches the expected 64-hex hash; staging uses a unique `create_dir` + `create_new` directory in `%TEMP%`, ZIP extraction invokes `%SystemRoot%\System32\tar.exe` by absolute path, and portable updates roll back if replacement or relaunch fails. Enforced: `src/updater.rs` `download_and_apply_update`, `sha256_hex`, `apply_setup_update`, `apply_portable_update`.
+- sinks: `WinHttpOpen`, `WinHttpSendRequest`, `BCryptHashData`, `std::process::Command`, `fs::rename`, `fs::copy`.
 
 ## Global invariants
 - G1 Build enforces `unsafe_op_in_unsafe_fn`, `unused_must_use = deny`, and `clippy::pedantic` cleanly (`cargo clippy --all-targets -- -D warnings`). Enforced: `Cargo.toml` `[lints]`.

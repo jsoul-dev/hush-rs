@@ -37,22 +37,75 @@ jobs:
       - name: Build release executable
         run: cargo build --release --locked
 
-      - name: Package release assets and SHA-256 checksum
+      - name: Package portable ZIP
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\hush-rs.exe dist\hush-rs.exe
-          $hash = (Get-FileHash dist\hush-rs.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  hush-rs.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force -Path dist, dist\portable | Out-Null
+          Copy-Item target\release\hush-rs.exe dist\portable\hush-rs.exe
+          Copy-Item README.md dist\portable\README.md
+          Copy-Item LICENSE dist\portable\LICENSE
+          $zipPath = "dist\hush-rs-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path dist\portable\* -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force dist\portable
+
+      - name: Build Windows Setup installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart("v")
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          & $iscc "/DAppVersion=$version" "/DOutputBaseName=hush-rs-$tag-windows-x64-setup" "installer\hush-rs.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = @(
+            "dist\hush-rs-$tag-windows-x64-setup.exe",
+            "dist\hush-rs-$tag-windows-x64-portable.zip"
+          )
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Expected release asset missing: $f" }
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            "$hash  $name"
+          }
+          $lines | Set-Content -Encoding ascii dist\SHA256SUMS.txt
           Get-Content dist\SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          & scripts\extract-changelog.ps1 `
+            -Tag "${{ github.ref_name }}" `
+            -ChangelogPath "CHANGELOG.md" `
+            -ChecksumsPath "dist\SHA256SUMS.txt" `
+            -OutputPath "dist\RELEASE_NOTES.md"
+          Get-Content dist\RELEASE_NOTES.md
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" `
-            dist\hush-rs.exe `
-            dist\SHA256SUMS.txt `
-            --title "hush-rs ${{ github.ref_name }}" `
-            --generate-notes
+          $tag = "${{ github.ref_name }}"
+          gh release create "$tag" `
+            "dist\hush-rs-$tag-windows-x64-setup.exe" `
+            "dist\hush-rs-$tag-windows-x64-portable.zip" `
+            "dist\SHA256SUMS.txt" `
+            --title "hush-rs $tag" `
+            --notes-file "dist\RELEASE_NOTES.md"

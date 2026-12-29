@@ -26,7 +26,9 @@ const CMD_RESET_SOUNDS: usize = 1013;
 const CMD_OSD: usize = 1014;
 const CMD_ALL_MICS: usize = 1015;
 const CMD_AUTOSTART: usize = 1016;
-const CMD_EXIT: usize = 1017;
+const CMD_CHECK_UPDATES: usize = 1017;
+const CMD_TOGGLE_CHECK_UPDATES: usize = 1018;
+const CMD_EXIT: usize = 1019;
 
 fn command_from_id(id: usize) -> Option<MenuCommand> {
     match id {
@@ -45,6 +47,8 @@ fn command_from_id(id: usize) -> Option<MenuCommand> {
         CMD_OSD => Some(MenuCommand::ToggleOsd),
         CMD_ALL_MICS => Some(MenuCommand::ToggleAllMics),
         CMD_AUTOSTART => Some(MenuCommand::ToggleAutostart),
+        CMD_CHECK_UPDATES => Some(MenuCommand::CheckForUpdates),
+        CMD_TOGGLE_CHECK_UPDATES => Some(MenuCommand::ToggleCheckUpdates),
         CMD_EXIT => Some(MenuCommand::Exit),
         _ => None,
     }
@@ -136,7 +140,22 @@ pub(super) fn display_popup_menu(hwnd: HWND, model: &MenuModel) -> Option<MenuCo
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        // Footer: version & exit
+        // Footer: updates, version & exit
+        if let Ok(updates_menu) = CreatePopupMenu() {
+            append_menu_item(
+                updates_menu,
+                MF_STRING,
+                CMD_CHECK_UPDATES,
+                "Check for Updates Now…",
+            );
+            append_check_item(
+                updates_menu,
+                CMD_TOGGLE_CHECK_UPDATES,
+                "Check on Startup",
+                model.check_updates,
+            );
+            append_submenu(menu, updates_menu, "Updates");
+        }
         append_menu_item(menu, MF_STRING | MF_GRAYED, 0, &model.version_label);
         append_menu_item(menu, MF_STRING, CMD_EXIT, "Quit");
 

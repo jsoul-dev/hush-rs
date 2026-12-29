@@ -9,6 +9,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "assets/logo/icons/hush-rs.ico"
+      - "installer/**"
+      - "scripts/**"
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -19,6 +21,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "assets/logo/icons/hush-rs.ico"
+      - "installer/**"
+      - "scripts/**"
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:

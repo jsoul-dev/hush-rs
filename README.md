@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  A fast, ultra-lightweight (~200 KB) native Windows microphone mute toggle written in Rust.<br/>
-  Press <strong><code>Shift+Z</code></strong> anywhere to reliably mute or unmute your microphone(s) — zero polling, zero background worker threads, zero UAC prompts, and zero external runtimes.
+  A fast, ultra-lightweight (~265 KB) native Windows microphone mute toggle &amp; Push-to-Talk utility written in Rust.<br/>
+  Press <strong><code>Shift+Z</code></strong> (or any custom key / mouse side button) anywhere to reliably mute or unmute your microphone(s) — with custom WAV cues, an anti-cheat-safe top-left OSD, verified updates, zero UAC prompts, and zero external runtimes.
 </p>
 
 ---
@@ -24,42 +24,52 @@
 ## Features
 
 - **Flexible global hotkey (`Shift+Z` default) + live Hotkey Capture**:
-  - Change your hotkey anytime from the tray menu (**Change Hotkey…**) by pressing any key, modifier combo (`Shift+Z`, `Ctrl+Alt+M`), single bare key (`V`, `CapsLock`, `RAlt`, `F9`), or mouse side button (`Mouse4`, `Mouse5`, `Mouse3`) — saved automatically to `config.ini`.
+  - Change your hotkey anytime from the tray menu (**Hotkey: …**) by pressing any key, modifier combo (`Shift+Z`, `Ctrl+X`, `Alt+X`, `Win+S`), single bare key (`V`, `CapsLock`, `RAlt`, `F9`), or mouse side button (`Mouse4`, `Mouse5`, `Mouse3`) — saved automatically to `config.ini` only after binding succeeds.
   - Uses native Win32 `RegisterHotKey` (`MOD_NOREPEAT`) for standard keyboard combos in Toggle mode (zero hooks in the default setup), and automatically switches to an ultra-lightweight pass-through low-level hook (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) when Push-to-Talk, bare single keys, or mouse buttons are used.
 - **Toggle & Push-to-Talk modes**:
   - **Toggle** is enabled by default; switch to **Push-to-Talk** anytime from **Mode ▸ Push-to-Talk** using the exact same hotkey.
-  - Push-to-Talk automatically mutes when enabled, unmutes while holding the hotkey (even while holding `Shift`/`Ctrl` to sprint or crouch in games), and includes a smooth 150 ms release tail so the ends of words are never clipped.
+  - Push-to-Talk automatically mutes when enabled, unmutes while holding the hotkey (even while holding `Shift`/`Ctrl` to sprint or crouch in games), includes a smooth 150 ms release tail, and runs a 300 ms UIPI watchdog so dropped key-ups across UAC/Admin/Lock Screen can never stick your mic open.
 - **Bulletproof Core Audio (WASAPI) control**:
   - **Mute All Microphones is enabled by default**, keeping every active capture device muted/unmuted in sync (switchable to default capture devices only via the tray menu or `--default-mic`).
   - Subscribes to `IMMNotificationClient` and `IAudioEndpointVolumeCallback` (filtering self-echoes via `APP_EVENT_CONTEXT`) to stay in sync across USB/Bluetooth hot-swaps, default device changes, and external mutes from Windows Settings or voice apps.
   - Automatically re-enumerates and retries once if a cached audio endpoint invalidates.
 - **Native system tray, custom sound cues & volume control**:
   - Programmatic 32×32 transparent anti-aliased tray icons (green = **ON**, red slashed = **MUTED**, gray slashed = **No device**) — no external `.ico` or `.wav` files required.
-  - Built-in subtle rising/falling sine chimes via in-memory `PlaySoundW`, plus optional **custom `.wav` files** for Mute and Unmute cues (**Sound ▸ Set Mute Sound… / Set Unmute Sound…**) and **volume control** (`25%`, `50%`, `75%`, `100%`, or any `0–100` in `config.ini`). Missing/invalid custom files automatically fall back to the built-in chimes.
+  - Built-in subtle rising/falling sine chimes via in-memory `PlaySoundW` (`50%` default volume), plus optional **custom `.wav` files** for Mute and Unmute cues (**Sound ▸ Set Mute Sound… / Set Unmute Sound…**) and **volume control** (`25%`, `50%`, `75%`, `100%`, or any `0–100` in `config.ini`). Missing/invalid custom files automatically fall back to the built-in chimes.
   - Auto-recovers the tray icon if Windows Explorer restarts (`TaskbarCreated`).
 - **On-Screen Status Overlay (OSD)**:
   - **ON by default** (toggleable via **Show On-Screen Status** in the tray menu) — displays a compact, auto-sized, click-through, non-focus-stealing translucent pill inset from the top-left of your primary monitor (`Mic ON` / `Mic MUTED`).
   - Anti-cheat-safe native Win32 topmost layered window (zero DLL injection) that renders over desktop apps, borderless-windowed games, and modern DX12/Windows 11 fullscreen games.
+- **SHA-256 verified built-in updater**:
+  - Checks GitHub Releases asynchronously once on startup (**Updates ▸ Check on Startup**, ON by default) or on demand (**Updates ▸ Check for Updates Now…**) over Windows native WinHTTP (`https://` strict GitHub host allowlist).
+  - Downloads `SHA256SUMS.txt` + the matching installer or portable ZIP, verifies the SHA-256 digest via Windows CNG (`BCrypt`) before applying anything, and seamlessly updates either Setup or Portable installs.
 - **Persistent `config.ini` & UAC-free autostart**:
   - Saves tray changes atomically to `%APPDATA%\hush-rs\config.ini` without clobbering unrelated fields or leaking per-run CLI overrides.
   - **Start with Windows** uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` — no Administrator rights and no UAC prompt on startup.
   - **Pause Hotkey** stays transient so your hotkey is always active again after a restart.
 - **Hardened single-instance lock**: Enforces strictly one tray instance per Windows user session using a per-user, per-session, Medium-IL Windows Private Namespace (`TokenUser` SID + session ID + `WinMediumLabelSid`).
-- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~250 KB standalone `.exe` with 0% idle CPU.
+- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~265 KB standalone `.exe` with 0% idle CPU.
 
 ---
 
 ## Installation
 
-### Option 1: Download Prebuilt Binary (Recommended)
+Grab the latest release from the [Releases](https://github.com/jsoul-dev/hush-rs/releases) page (see [CHANGELOG.md](CHANGELOG.md) for full release history):
 
-1. Download `hush-rs.exe` (and verify against `SHA256SUMS.txt`) from the [Releases](https://github.com/jsoul-dev/hush-rs/releases) page.
-2. Move `hush-rs.exe` into a dedicated per-user folder such as `%LOCALAPPDATA%\Programs\hush-rs\hush-rs.exe`.
-3. Double-click `hush-rs.exe` to start it silently in the system tray.
+### Option 1: Windows Setup Installer (Recommended)
+
+1. Download `hush-rs-vX.Y.Z-windows-x64-setup.exe` (and verify against `SHA256SUMS.txt`).
+2. Run the installer — it installs per-user into `%LOCALAPPDATA%\Programs\hush-rs\` with **no UAC prompt**, adds a Start Menu shortcut, and registers a clean uninstaller under Windows **Settings → Apps**.
+
+### Option 2: Portable ZIP
+
+1. Download `hush-rs-vX.Y.Z-windows-x64-portable.zip` (and verify against `SHA256SUMS.txt`).
+2. Extract to a private per-user folder such as `%LOCALAPPDATA%\Programs\hush-rs\`.
+3. Double-click `hush-rs.exe` to run silently in the system tray.
 
 > **Security note:** Avoid running `hush-rs.exe` directly from `%USERPROFILE%\Downloads`. Placing it in a private directory such as `%LOCALAPPDATA%\Programs\hush-rs\` prevents Windows DLL search-order planting for `winmm.dll`.
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 Requires Rust **1.88+** on Windows (`x86_64-pc-windows-msvc`):
 
@@ -85,9 +95,9 @@ Run `hush-rs.exe` with no arguments to start it silently in the system tray.
 | **Red slashed mic icon** | Microphone(s) **MUTED** |
 | **Gray slashed mic icon** | No active capture device found |
 | **`Shift+Z`** (or custom hotkey) / **Left-click** | Toggle mic (or hold to talk in Push-to-Talk mode) |
-| **Right-click** | Open menu: status header, `Mode (Toggle/Push-to-Talk) ▸`, `Hotkey: …`, `Pause Hotkey`, `Sound (50%) ▸` (toggle, `Volume ▸`, custom Mute/Unmute `.wav`, reset), `Show On-Screen Status`, `Mute All Microphones`, `Start with Windows`, version label, `Quit` |
+| **Right-click** | Open menu: status header, `Mode (Toggle/Push-to-Talk) ▸`, `Hotkey: …`, `Pause Hotkey`, `Sound (50%) ▸` (toggle, `Volume ▸`, custom Mute/Unmute `.wav`, reset), `Show On-Screen Status`, `Mute All Microphones`, `Start with Windows`, `Updates ▸` (`Check for Updates Now…`, `Check on Startup`), version label, `Quit` |
 
-> **Tip about `Shift+Z`:** Because `Shift+Z` is registered globally so toggling your mic doesn't type `Z` into chats or games, use **Pause Hotkey**, press **Caps Lock + `z`**, or click **Change Hotkey…** in the tray menu to bind any key or mouse side button you prefer.
+> **Tip about `Shift+Z`:** Because `Shift+Z` is registered globally so toggling your mic doesn't type `Z` into chats or games, use **Pause Hotkey**, press **Caps Lock + `z`**, or click **Hotkey: …** in the tray menu to bind any key or mouse side button you prefer.
 
 ---
 
@@ -108,6 +118,7 @@ mute_sound =
 unmute_sound =
 mute_all_mics = true
 osd_enabled = true
+check_updates = true
 ```
 
 - Every tray menu change atomically patches only that setting in `config.ini` (preserving manual edits).
@@ -130,6 +141,7 @@ One-shot CLI flags work even while the tray app is already running, and inherit 
 | `--mute-sound <PATH>` | Override mute `.wav` sound cue for this run |
 | `--unmute-sound <PATH>` | Override unmute `.wav` sound cue for this run |
 | `--osd` / `--no-osd` | Enable (default) or disable the top-left on-screen status overlay for this run |
+| `--update-check` / `--no-update-check` | Enable (default) or disable the startup update check for this run |
 | `--all-mics` / `--default-mic` | Control all active microphones (default) or only default capture device(s) for this run |
 | `--config <PATH>` | Use a custom local `config.ini` file path |
 | `--status` | Print current microphone mute status (`Mic: ON` / `Mic: MUTED`) and exit |
@@ -164,6 +176,7 @@ hush-rs.exe --ptt --hotkey mouse4 --osd
 - [`src/hotkey.rs`](src/hotkey.rs) & [`src/hotkey_dialog.rs`](src/hotkey_dialog.rs) — Unified key table, shared `ModifierTracker`, `HotkeyBinding` RAII guard (`RegisterHotKey` + pass-through `WH_KEYBOARD_LL`/`WH_MOUSE_LL`), and native live key-capture dialog.
 - [`src/osd.rs`](src/osd.rs) — Anti-cheat-safe click-through topmost layered OSD pill (`UpdateLayeredWindow`, DPI-aware dynamic width, smooth fade-out).
 - [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Shared supersampled ARGB vector mic rendering, strict RIFF `.wav` parser & file picker, and heap-pinned `PlaySoundW` audio cues with volume scaling.
+- [`src/updater.rs`](src/updater.rs) — Zero-dependency WinHTTP HTTPS update checker + Windows CNG (`BCrypt`) SHA-256 verification and atomic Setup/Portable update handoff.
 
 See [THREAT-MODEL.md](THREAT-MODEL.md) for trust boundaries and enforced invariants, and [SECURITY.md](SECURITY.md) for reporting security issues.
 

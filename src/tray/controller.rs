@@ -18,6 +18,8 @@ pub(super) enum MenuCommand {
     ToggleOsd,
     ToggleAllMics,
     ToggleAutostart,
+    CheckForUpdates,
+    ToggleCheckUpdates,
     Exit,
 }
 
@@ -50,6 +52,7 @@ pub(super) struct MenuModel {
     pub osd_enabled: bool,
     pub all_mics: bool,
     pub autostart_enabled: bool,
+    pub check_updates: bool,
     pub version_label: String,
 }
 
@@ -84,6 +87,9 @@ pub(super) enum TrayEffect {
     SetAudioScope(MicScope),
     PatchConfig(ConfigPatch),
     SetAutostart(bool),
+    CheckForUpdates {
+        manual: bool,
+    },
     ShowError(String),
     Quit,
 }
@@ -196,6 +202,7 @@ impl TrayController {
             osd_enabled: self.config.osd_enabled,
             all_mics: self.config.scope == MicScope::AllActiveDevices,
             autostart_enabled: self.autostart_enabled,
+            check_updates: self.config.check_updates,
             version_label: format!("hush-rs v{}", env!("CARGO_PKG_VERSION")),
         }
     }
@@ -486,6 +493,13 @@ impl TrayController {
                 ]
             }
             MenuCommand::ToggleAutostart => vec![TrayEffect::SetAutostart(!self.autostart_enabled)],
+            MenuCommand::CheckForUpdates => vec![TrayEffect::CheckForUpdates { manual: true }],
+            MenuCommand::ToggleCheckUpdates => {
+                self.config.check_updates = !self.config.check_updates;
+                vec![TrayEffect::PatchConfig(ConfigPatch::CheckUpdates(
+                    self.config.check_updates,
+                ))]
+            }
             MenuCommand::Exit => vec![TrayEffect::Quit],
         }
     }

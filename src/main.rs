@@ -9,6 +9,7 @@ mod icon;
 mod osd;
 mod sound;
 mod tray;
+mod updater;
 
 use std::process::ExitCode;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
@@ -201,7 +202,13 @@ fn main() -> ExitCode {
         Action::RunTray {
             config,
             config_source,
+            wait_pid,
         } => {
+            if let Some(pid) = wait_pid {
+                updater::wait_for_previous_instance(pid);
+            }
+            updater::cleanup_old_binary();
+
             let _lock = match InstanceLock::acquire() {
                 Ok(Some(lock)) => lock,
                 Ok(None) => return ExitCode::SUCCESS, // Already running in this user session.
@@ -282,6 +289,8 @@ fn print_help() {
            --unmute-sound <PATH> Override unmute .wav cue for this run\n\
            --osd                 Show top-left on-screen status overlay for this run (default)\n\
            --no-osd              Hide on-screen status overlay for this run\n\
+           --update-check        Check for updates on startup for this run (default)\n\
+           --no-update-check     Skip startup update check for this run\n\
            --all-mics            Control all active microphones for this run (default)\n\
            --default-mic         Control only default capture device(s) for this run\n\
            --config <PATH>       Use a custom local config.ini file path\n\
