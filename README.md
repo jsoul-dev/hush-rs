@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  A fast, ultra-lightweight (~265 KB) native Windows microphone mute toggle &amp; Push-to-Talk utility written in Rust.<br/>
+  A fast, ultra-lightweight (~360 KB) native Windows microphone mute toggle &amp; Push-to-Talk utility written in Rust.<br/>
   Press <strong><code>Shift+Z</code></strong> (or any custom key / mouse side button) anywhere to reliably mute or unmute your microphone(s) — with custom WAV cues, an anti-cheat-safe top-left OSD, verified updates, zero UAC prompts, and zero external runtimes.
 </p>
 
@@ -48,7 +48,7 @@
   - **Start with Windows** uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` — no Administrator rights and no UAC prompt on startup.
   - **Pause Hotkey** stays transient so your hotkey is always active again after a restart.
 - **Hardened single-instance lock**: Enforces strictly one tray instance per Windows user session using a per-user, per-session, Medium-IL Windows Private Namespace (`TokenUser` SID + session ID + `WinMediumLabelSid`).
-- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~265 KB standalone `.exe` with 0% idle CPU.
+- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~360 KB standalone `.exe` with 0% idle CPU.
 
 ---
 
@@ -176,7 +176,7 @@ hush-rs.exe --ptt --hotkey mouse4 --osd
 - [`src/hotkey.rs`](src/hotkey.rs) & [`src/hotkey_dialog.rs`](src/hotkey_dialog.rs) — Unified key table, shared `ModifierTracker`, `HotkeyBinding` RAII guard (`RegisterHotKey` + pass-through `WH_KEYBOARD_LL`/`WH_MOUSE_LL`), and native live key-capture dialog.
 - [`src/osd.rs`](src/osd.rs) — Anti-cheat-safe click-through topmost layered OSD pill (`UpdateLayeredWindow`, DPI-aware dynamic width, smooth fade-out).
 - [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Shared supersampled ARGB vector mic rendering, strict RIFF `.wav` parser & file picker, and heap-pinned `PlaySoundW` audio cues with volume scaling.
-- [`src/updater.rs`](src/updater.rs) — Zero-dependency WinHTTP HTTPS update checker + Windows CNG (`BCrypt`) SHA-256 verification and atomic Setup/Portable update handoff.
+- [`src/updater/`](src/updater/) — Zero-dependency WinHTTP HTTPS update checker (`http.rs`), Windows CNG (`BCrypt`) SHA-256 & JSON verification (`verify.rs`), and atomic Setup/Portable update handoff (`mod.rs`).
 
 See [THREAT-MODEL.md](THREAT-MODEL.md) for trust boundaries and enforced invariants, and [SECURITY.md](SECURITY.md) for reporting security issues.
 

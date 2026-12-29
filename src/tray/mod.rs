@@ -27,7 +27,7 @@ use crate::hotkey_dialog;
 use crate::icon::TrayIcons;
 use crate::osd::OsdOverlay;
 use crate::sound::{self, Cue, SoundPlayer};
-use crate::updater::{self, ReleaseInfo, SemVer, UpdateCheckOutcome};
+use crate::updater::{self, ApplyOutcome, ReleaseInfo, SemVer, UpdateCheckOutcome};
 
 use self::controller::{TrayController, TrayEffect, TrayView};
 
@@ -43,15 +43,14 @@ const WM_AUDIO_VOLUME_CHANGED: u32 = WM_APP + 2;
 const WM_AUDIO_DEVICES_CHANGED: u32 = WM_APP + 3;
 const WM_HOOK_KEY_DOWN: u32 = WM_APP + 4;
 const WM_HOOK_KEY_UP: u32 = WM_APP + 5;
-const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 6;
-const WM_UPDATE_APPLY_DONE: u32 = WM_APP + 7;
+const WM_UPDATE_DONE: u32 = WM_APP + 6;
 
 enum UpdateJobOutcome {
     Checked {
         manual: bool,
         result: Result<UpdateCheckOutcome, String>,
     },
-    Applied(Result<(), String>),
+    Applied(Result<ApplyOutcome, String>),
 }
 
 struct OwnedWindow(HWND);
@@ -95,6 +94,7 @@ impl DialogGuard {
 impl Drop for DialogGuard {
     fn drop(&mut self) {
         DIALOG_OPEN.set(false);
+        repost_pending_update_if_any();
     }
 }
 
@@ -107,6 +107,7 @@ struct Win32Resources {
     sound: SoundPlayer,
     osd: Option<OsdOverlay>,
     update_busy: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     update_slot: Arc<Mutex<Option<UpdateJobOutcome>>>,
 }
 
@@ -233,6 +234,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
             sound: sound_player,
             osd,
             update_busy: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             update_slot: Arc::new(Mutex::new(None)),
         };
 
@@ -276,6 +278,7 @@ fn teardown_resources() {
                 let _ = KillTimer(Some(res.hwnd), TIMER_PTT_RELEASE_ID);
                 let _ = KillTimer(Some(res.hwnd), TIMER_PTT_WATCHDOG_ID);
             }
+            res.shutting_down.store(true, Ordering::Release);
             if was_ptt_live {
                 let _ = res.mic.set_muted(true);
             }
@@ -547,6 +550,7 @@ fn show_context_menu() {
     };
 
     MENU_OPEN.set(false);
+    repost_pending_update_if_any();
 
     if let Some(cmd) = selected
         && let Some(effects) = with_controller(|ctrl| ctrl.on_menu_command(cmd))
@@ -644,7 +648,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_UPDATE_CHECK_DONE | WM_UPDATE_APPLY_DONE => {
+        WM_UPDATE_DONE => {
             handle_update_notification();
             LRESULT(0)
         }
@@ -729,45 +733,26 @@ fn prompt_yes_no_dialog(title: &str, body: &str) -> bool {
     }
 }
 
-fn spawn_update_check(manual: bool) {
-    let job = with_resources(|res| {
-        if res.update_busy.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        Some((
-            res.hwnd.0 as isize,
-            Arc::clone(&res.update_busy),
-            Arc::clone(&res.update_slot),
-        ))
+fn repost_pending_update_if_any() {
+    if DIALOG_OPEN.get() || MENU_OPEN.get() {
+        return;
+    }
+    let pending_hwnd = with_resources(|res| {
+        let has_pending = res.update_slot.lock().is_ok_and(|g| g.is_some());
+        has_pending.then_some(res.hwnd)
     })
     .flatten();
-
-    let Some((hwnd_raw, busy, slot)) = job else {
-        if manual && let Some(_guard) = DialogGuard::enter() {
-            show_info_dialog(
-                "hush-rs — Updates",
-                "An update check or download is already in progress.",
-            );
+    if let Some(hwnd) = pending_hwnd {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_UPDATE_DONE, WPARAM(0), LPARAM(0));
         }
-        return;
-    };
-
-    let _ = std::thread::Builder::new()
-        .name("hush-update-check".to_string())
-        .spawn(move || {
-            let result = updater::check_for_updates();
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(UpdateJobOutcome::Checked { manual, result });
-            }
-            busy.store(false, Ordering::Release);
-            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_UPDATE_CHECK_DONE, WPARAM(0), LPARAM(0));
-            }
-        });
+    }
 }
 
-fn spawn_update_apply(release: ReleaseInfo) {
+fn spawn_update_job<F>(thread_name: &str, warn_if_busy: bool, work: F)
+where
+    F: FnOnce(Option<std::path::PathBuf>, Arc<AtomicBool>) -> UpdateJobOutcome + Send + 'static,
+{
     let job = with_resources(|res| {
         if res.update_busy.swap(true, Ordering::AcqRel) {
             return None;
@@ -778,32 +763,79 @@ fn spawn_update_apply(release: ReleaseInfo) {
                 .custom_path()
                 .map(std::path::Path::to_path_buf),
             Arc::clone(&res.update_busy),
+            Arc::clone(&res.shutting_down),
             Arc::clone(&res.update_slot),
         ))
     })
     .flatten();
 
-    let Some((hwnd_raw, custom_cfg, busy, slot)) = job else {
+    let Some((hwnd_raw, custom_cfg, busy, shutting_down, slot)) = job else {
+        if warn_if_busy && let Some(_guard) = DialogGuard::enter() {
+            show_info_dialog(
+                "hush-rs — Updates",
+                "An update check or download is already in progress.",
+            );
+        }
         return;
     };
 
-    let _ = std::thread::Builder::new()
-        .name("hush-update-apply".to_string())
+    let busy_err = Arc::clone(&busy);
+    let spawned = std::thread::Builder::new()
+        .name(thread_name.to_string())
         .spawn(move || {
-            let result = updater::download_and_apply_update(&release, custom_cfg.as_deref());
+            let outcome = work(custom_cfg, shutting_down);
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some(UpdateJobOutcome::Applied(result));
+                *guard = Some(outcome);
             }
-            busy.store(false, Ordering::Release);
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_UPDATE_APPLY_DONE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_UPDATE_DONE, WPARAM(0), LPARAM(0));
             }
         });
+
+    if spawned.is_err() {
+        busy_err.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_update_check(manual: bool) {
+    spawn_update_job("hush-update-check", manual, move |_cfg, _shutdown| {
+        UpdateJobOutcome::Checked {
+            manual,
+            result: updater::check_for_updates(),
+        }
+    });
+}
+
+fn spawn_update_apply(release: ReleaseInfo) {
+    spawn_update_job(
+        "hush-update-apply",
+        false,
+        move |custom_cfg, shutting_down| {
+            UpdateJobOutcome::Applied(updater::download_and_apply_update(
+                &release,
+                custom_cfg.as_deref(),
+                &shutting_down,
+            ))
+        },
+    );
 }
 
 fn handle_update_notification() {
-    let outcome = with_resources(|res| res.update_slot.lock().ok()?.take()).flatten();
+    // Defer without draining `update_slot` while a popup menu or modal dialog is open;
+    // `repost_pending_update_if_any` will re-trigger once the menu/dialog closes.
+    if DIALOG_OPEN.get() || MENU_OPEN.get() {
+        return;
+    }
+
+    let outcome = with_resources(|res| {
+        let taken = res.update_slot.lock().ok()?.take();
+        if taken.is_some() {
+            res.update_busy.store(false, Ordering::Release);
+        }
+        taken
+    })
+    .flatten();
     let Some(outcome) = outcome else {
         return;
     };
@@ -845,14 +877,16 @@ fn handle_update_notification() {
                 }
             }
         },
-        UpdateJobOutcome::Applied(Ok(())) => {
-            // Verified installer or updated portable binary has been launched; exit cleanly so
-            // it can complete the handoff without an InstanceLock collision.
+        UpdateJobOutcome::Applied(Ok(ApplyOutcome::ExitForPortableSwap)) => {
             if let Some(hwnd) = with_resources(|res| res.hwnd) {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
             }
+        }
+        UpdateJobOutcome::Applied(Ok(ApplyOutcome::SetupWizardLaunched)) => {
+            // Leave hush-rs running while the user reviews the Inno Setup wizard; if they click
+            // Install, Inno Setup's `CloseApplications` gracefully closes hush-rs.exe via WM_CLOSE.
         }
         UpdateJobOutcome::Applied(Err(err)) => {
             if let Some(_guard) = DialogGuard::enter() {

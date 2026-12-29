@@ -9,7 +9,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$version = $Tag.TrimStart("v")
+$version = $Tag -replace '^v', ''
 if (-not (Test-Path $ChangelogPath)) {
     throw "Changelog file not found: $ChangelogPath"
 }
@@ -52,7 +52,10 @@ if ($compareLine -and $compareLine -match "^\[[^\]]+\]:\s+(https?://\S+)") {
 $sections = New-Object System.Collections.Generic.List[string]
 $sections.Add($body)
 
-if ($ChecksumsPath -and (Test-Path $ChecksumsPath)) {
+if ($ChecksumsPath) {
+    if (-not (Test-Path $ChecksumsPath)) {
+        throw "Checksums file not found: $ChecksumsPath"
+    }
     $sums = (Get-Content -Path $ChecksumsPath -Raw).Trim()
     if ($sums) {
         $sections.Add("### Downloads & Verification`n`n- **Installer (recommended):** ``hush-rs-$Tag-windows-x64-setup.exe`` — UAC-free per-user setup (Start Menu + Windows Apps uninstaller).`n- **Portable:** ``hush-rs-$Tag-windows-x64-portable.zip`` — standalone ``hush-rs.exe`` + docs, no installation required.`n`n``````text`n$sums`n``````")

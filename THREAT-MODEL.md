@@ -68,13 +68,13 @@
 - sinks: `IMMDeviceEnumerator`, `IAudioEndpointVolume::SetMute`, `CoTaskMemFree`.
 
 ### S5 Update Checker & Verified Self-Updater (Outbound HTTPS)
-- paths: `src/updater.rs`, `src/tray/mod.rs`
+- paths: `src/updater/`, `src/tray/mod.rs`
 - reached by: P3 (on startup when `check_updates = true` or via `Updates ▸ Check for Updates Now…`), remote GitHub Releases responses (`api.github.com`, `github.com`, `*.githubusercontent.com`).
 - input: GitHub Releases JSON (`tag_name`, `assets`), `SHA256SUMS.txt`, downloaded setup `.exe` or portable `.zip`.
 - invariants:
-  - I12 Every HTTP request enforces `https://` (`WINHTTP_FLAG_SECURE`), disables automatic WinHTTP redirects (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`), and validates every redirect hop against a strict GitHub host allowlist (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) with hard size caps (256 KiB JSON, 64 KiB sums, 32 MiB asset) and timeouts. Enforced: `src/updater.rs` `parse_allowed_https_url`, `https_get_bytes`, `winhttp_single_get`.
-  - I13 No downloaded installer or portable archive is executed or copied until `SHA256SUMS.txt` is fetched over HTTPS and the payload's Windows CNG (`BCrypt`) SHA-256 digest matches the expected 64-hex hash; staging uses a unique `create_dir` + `create_new` directory in `%TEMP%`, ZIP extraction invokes `%SystemRoot%\System32\tar.exe` by absolute path, and portable updates roll back if replacement or relaunch fails. Enforced: `src/updater.rs` `download_and_apply_update`, `sha256_hex`, `apply_setup_update`, `apply_portable_update`.
-- sinks: `WinHttpOpen`, `WinHttpSendRequest`, `BCryptHashData`, `std::process::Command`, `fs::rename`, `fs::copy`.
+  - I12 Every HTTP request enforces `https://` (`WINHTTP_FLAG_SECURE`), fails closed if `WinHttpSetOption(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)` or `WinHttpSetTimeouts` fails, and validates every redirect hop against a strict GitHub host allowlist (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) with hard size caps (256 KiB JSON, 64 KiB sums, 32 MiB asset) and strict URL character validation. Enforced: `src/updater/http.rs` `parse_allowed_https_url`, `https_get_bytes`, `winhttp_single_get`.
+  - I13 No downloaded installer or portable archive is executed or copied until `SHA256SUMS.txt` is fetched over HTTPS and the payload's Windows CNG (`BCrypt`) SHA-256 digest matches the expected 64-hex hash; staging uses a unique `create_dir` + `create_new` directory in `%TEMP%`, ZIP extraction resolves `tar.exe` via Win32 `GetSystemDirectoryW` (never `SystemRoot` env var) with `CREATE_NO_WINDOW`, validates extracted `hush-rs.exe` via `symlink_metadata` + bounded PE `MZ` header check, stages onto the target volume before renaming, and rolls back if replacement or relaunch fails. Enforced: `src/updater/mod.rs` `download_and_apply_update`, `apply_portable_update`, `src/updater/verify.rs` `sha256_hex`.
+- sinks: `WinHttpOpen`, `WinHttpSendRequest`, `BCryptHashData`, `GetSystemDirectoryW`, `std::process::Command`, `fs::rename`, `fs::copy`.
 
 ## Global invariants
 - G1 Build enforces `unsafe_op_in_unsafe_fn`, `unused_must_use = deny`, and `clippy::pedantic` cleanly (`cargo clippy --all-targets -- -D warnings`). Enforced: `Cargo.toml` `[lints]`.

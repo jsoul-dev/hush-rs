@@ -12,10 +12,30 @@ jobs:
   release:
     name: Build & Publish Windows Release
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Validate release tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag '$tag' must match strict semantic version format 'vMAJOR.MINOR.PATCH'."
+          }
+          $tagVersion = $Matches[1]
+          $cargoToml = Get-Content -Path Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml."
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $tagVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'."
+          }
+          Write-Host "Validated release tag $tag against Cargo.toml ($cargoVersion)."
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,7 +60,7 @@ jobs:
       - name: Package portable ZIP
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           New-Item -ItemType Directory -Force -Path dist, dist\portable | Out-Null
           Copy-Item target\release\hush-rs.exe dist\portable\hush-rs.exe
           Copy-Item README.md dist\portable\README.md
@@ -52,20 +72,17 @@ jobs:
       - name: Build Windows Setup installer (Inno Setup)
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $version = $tag.TrimStart("v")
+          $tag = $env:RELEASE_TAG
+          $version = $tag -replace '^v', ''
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $cmd = Get-Command iscc -ErrorAction SilentlyContinue
             if ($cmd) {
               $iscc = $cmd.Source
-            } else {
-              choco install innosetup -y --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
           if (-not (Test-Path $iscc)) {
-            throw "Inno Setup compiler (ISCC.exe) not found."
+            throw "Inno Setup 6 compiler (ISCC.exe) is not preinstalled on this runner."
           }
           & $iscc "/DAppVersion=$version" "/DOutputBaseName=hush-rs-$tag-windows-x64-setup" "installer\hush-rs.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -73,7 +90,7 @@ jobs:
       - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $files = @(
             "dist\hush-rs-$tag-windows-x64-setup.exe",
             "dist\hush-rs-$tag-windows-x64-portable.zip"
@@ -91,10 +108,11 @@ jobs:
         shell: pwsh
         run: |
           & scripts\extract-changelog.ps1 `
-            -Tag "${{ github.ref_name }}" `
+            -Tag $env:RELEASE_TAG `
             -ChangelogPath "CHANGELOG.md" `
             -ChecksumsPath "dist\SHA256SUMS.txt" `
             -OutputPath "dist\RELEASE_NOTES.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content dist\RELEASE_NOTES.md
 
       - name: Create GitHub Release
@@ -102,10 +120,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           gh release create "$tag" `
             "dist\hush-rs-$tag-windows-x64-setup.exe" `
             "dist\hush-rs-$tag-windows-x64-portable.zip" `
             "dist\SHA256SUMS.txt" `
             --title "hush-rs $tag" `
             --notes-file "dist\RELEASE_NOTES.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

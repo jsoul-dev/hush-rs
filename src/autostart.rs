@@ -148,8 +148,9 @@ pub fn set_enabled(enable: bool, source: &ConfigSource) -> Result<(), String> {
     apply_autostart(&mut store, enable, &exe, source.custom_path())
 }
 
-/// Checks exact (case-insensitive) equality against the canonical Run command so stale
-/// pre-`config.ini` flags or mismatched `--config` entries are never treated as enabled.
+/// Checks exact (case-insensitive) equality against the canonical Run command (plus the
+/// always-quoted form written by Inno Setup for spaceless paths when no custom `--config` is
+/// used) so stale pre-`config.ini` flags or mismatched `--config` entries are rejected.
 fn matches_expected(
     store: &dyn RunKeyStore,
     exe_path: &Path,
@@ -158,8 +159,18 @@ fn matches_expected(
     let Some(stored) = store.read_value() else {
         return false;
     };
+    let trimmed = stored.trim();
     let expected = AppConfig::format_run_command(exe_path, custom_config_path);
-    stored.trim().eq_ignore_ascii_case(&expected)
+    if trimmed.eq_ignore_ascii_case(&expected) {
+        return true;
+    }
+    if custom_config_path.is_none() {
+        let quoted = format!("\"{}\"", exe_path.to_string_lossy());
+        if trimmed.eq_ignore_ascii_case(&quoted) {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply_autostart(
@@ -223,6 +234,12 @@ mod tests {
         apply_autostart(&mut store, true, exe, Some(custom)).unwrap();
         assert!(matches_expected(&store, exe, Some(custom)));
         assert!(!matches_expected(&store, exe, None));
+
+        // Inno Setup always quotes the executable path even when there are no spaces.
+        let spaceless = Path::new(r"C:\Users\Alice\AppData\Local\Programs\hush-rs\hush-rs.exe");
+        store.value = Some(format!("\"{}\"", spaceless.display()));
+        assert!(matches_expected(&store, spaceless, None));
+        assert!(!matches_expected(&store, spaceless, Some(custom)));
 
         apply_autostart(&mut store, false, exe, None).unwrap();
         assert!(!matches_expected(&store, exe, None));
