@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, eCapture, eCommunications, eConsole,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    eCapture, eCommunications, eConsole,
 };
-use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::core::{GUID, PCWSTR, Result, implement};
 
@@ -132,9 +132,7 @@ impl<B: CaptureBackend> MicControllerImpl<B> {
     /// Reads current mute status, auto-refreshing once if any cached endpoint errored.
     pub fn status(&mut self) -> MicStatus {
         let (first, had_error) = self.read_status_once();
-        if !had_error
-            && let Some(status) = first
-        {
+        if !had_error && let Some(status) = first {
             return status;
         }
         self.refresh_endpoints();
@@ -287,7 +285,11 @@ struct DeviceNotificationClient {
 }
 
 impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
-    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> Result<()> {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> Result<()> {
         (self.on_event)(AudioEvent::DevicesChanged);
         Ok(())
     }

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -14,7 +14,7 @@ use crate::audio::MicScope;
 use crate::hotkey::Hotkey;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: PCWSTR = w!("MicToggleShiftZ");
+const VALUE_NAME: PCWSTR = w!("HushRs");
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -73,9 +73,9 @@ impl AppConfig {
     pub fn to_ini(&self) -> String {
         let mute_all = self.scope == MicScope::AllActiveDevices;
         format!(
-            "# mic-toggle configuration\n\
+            "# hush-rs configuration\n\
              # Changes from the tray menu are saved here automatically.\n\
-             # Restart mic-toggle after editing this file manually.\n\
+             # Restart hush-rs after editing this file manually.\n\
              \n\
              hotkey = {}\n\
              sound_enabled = {}\n\
@@ -197,17 +197,16 @@ pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
         return Err("--config must point to a file path, not a directory".to_string());
     }
 
-    std::path::absolute(path)
-        .map_err(|e| format!("failed to resolve --config path '{raw}': {e}"))
+    std::path::absolute(path).map_err(|e| format!("failed to resolve --config path '{raw}': {e}"))
 }
 
-/// Resolves the default user configuration path: `%APPDATA%\MicToggle\config.ini`.
+/// Resolves the default user configuration path: `%APPDATA%\hush-rs\config.ini`.
 #[must_use]
 pub fn default_config_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("MicToggle").join("config.ini");
+        return PathBuf::from(appdata).join("hush-rs").join("config.ini");
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -290,16 +289,25 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
             )
         })?;
 
-    if let Err(e) = tmp_file.write_all(payload.as_bytes()).and_then(|()| tmp_file.sync_all()) {
+    if let Err(e) = tmp_file
+        .write_all(payload.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temporary config '{}': {e}", tmp_path.display()));
+        return Err(format!(
+            "failed to write temporary config '{}': {e}",
+            tmp_path.display()
+        ));
     }
     drop(tmp_file);
 
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to replace config '{}': {e}", path.display()));
+        return Err(format!(
+            "failed to replace config '{}': {e}",
+            path.display()
+        ));
     }
 
     Ok(())
@@ -415,9 +423,10 @@ where
         return Err(format!("'{tray_flag}' cannot be combined with '{m}'"));
     }
 
-    let config_source = ov
-        .config_path
-        .map_or_else(|| ConfigSource::Default(default_path()), ConfigSource::Custom);
+    let config_source = ov.config_path.map_or_else(
+        || ConfigSource::Default(default_path()),
+        ConfigSource::Custom,
+    );
     let mut config = load(config_source.path());
 
     if let Some(hk) = ov.hotkey {
@@ -455,8 +464,10 @@ fn set_mode(slot: &mut Option<&'static str>, flag: &'static str) -> Result<(), S
 /// Quotes one argument following Microsoft's `CommandLineToArgvW` escaping rules.
 #[must_use]
 pub fn quote_windows_arg(arg: &str) -> String {
-    let needs_quotes =
-        arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"'));
+    let needs_quotes = arg.is_empty()
+        || arg
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"'));
     if !needs_quotes {
         return arg.to_string();
     }
@@ -547,7 +558,10 @@ impl RunKeyStore for WindowsRunKeyStore {
             }
             let actual_words = (byte_len as usize) / 2;
             let trimmed = &buf[..actual_words.min(buf.len())];
-            let end = trimmed.iter().position(|&c| c == 0).unwrap_or(trimmed.len());
+            let end = trimmed
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(trimmed.len());
             Some(String::from_utf16_lossy(&trimmed[..end]))
         }
     }
@@ -570,8 +584,7 @@ impl RunKeyStore for WindowsRunKeyStore {
             .map_err(|e| format!("failed to open Windows Run key: {e}"))?;
 
             let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes =
-                std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+            let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
             let result = RegSetValueExW(hkey, VALUE_NAME, Some(0), REG_SZ, Some(bytes))
                 .ok()
                 .map_err(|e| format!("failed to write Windows Run entry: {e}"));
@@ -618,8 +631,8 @@ pub fn is_autostart_enabled(source: &ConfigSource) -> bool {
 }
 
 pub fn set_autostart_enabled(enable: bool, source: &ConfigSource) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("failed to resolve executable path: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed to resolve executable path: {e}"))?;
     let mut store = WindowsRunKeyStore;
     apply_autostart(&mut store, enable, &exe, source.custom_path())
 }
@@ -757,13 +770,26 @@ mod tests {
         let loader = |_: &Path| AppConfig::default();
         let def = || PathBuf::from("C:\\fake\\config.ini");
 
-        assert!(parse_args_with_loader(&["--status".into(), "--toggle".into()], def, loader).is_err());
-        assert!(parse_args_with_loader(&["--status".into(), "--no-sound".into()], def, loader).is_err());
-        assert!(parse_args_with_loader(&["--sound".into(), "--no-sound".into()], def, loader).is_err());
-        assert!(parse_args_with_loader(&["--all-mics".into(), "--default-mic".into()], def, loader).is_err());
         assert!(
-            parse_args_with_loader(&["--toggle".into(), "--hotkey".into(), "shift+z".into()], def, loader)
+            parse_args_with_loader(&["--status".into(), "--toggle".into()], def, loader).is_err()
+        );
+        assert!(
+            parse_args_with_loader(&["--status".into(), "--no-sound".into()], def, loader).is_err()
+        );
+        assert!(
+            parse_args_with_loader(&["--sound".into(), "--no-sound".into()], def, loader).is_err()
+        );
+        assert!(
+            parse_args_with_loader(&["--all-mics".into(), "--default-mic".into()], def, loader)
                 .is_err()
+        );
+        assert!(
+            parse_args_with_loader(
+                &["--toggle".into(), "--hotkey".into(), "shift+z".into()],
+                def,
+                loader
+            )
+            .is_err()
         );
         // Reject UNC, device namespace, control characters, and empty paths
         assert!(validate_custom_config_path(r"\\attacker\share\config.ini").is_err());
@@ -777,7 +803,7 @@ mod tests {
 
     #[test]
     fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
-        let dir = std::env::temp_dir().join(format!("mic-toggle-patch-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hush-rs-patch-test-{}", std::process::id()));
         let path = dir.join("work.cfg");
         let _ = fs::remove_dir_all(&dir);
 
@@ -803,23 +829,27 @@ mod tests {
     fn quotes_windows_arguments_safely() {
         assert_eq!(quote_windows_arg("simple"), "simple");
         assert_eq!(
-            quote_windows_arg(r"C:\Program Files\Mic Toggle\mic-toggle.exe"),
-            r#""C:\Program Files\Mic Toggle\mic-toggle.exe""#
+            quote_windows_arg(r"C:\Program Files\hush-rs\hush-rs.exe"),
+            r#""C:\Program Files\hush-rs\hush-rs.exe""#
         );
         assert_eq!(quote_windows_arg("has\ttab"), "\"has\ttab\"");
         assert_eq!(quote_windows_arg(r"trailing\"), r"trailing\");
-        assert_eq!(quote_windows_arg(r"space trailing\"), r#""space trailing\\""#);
+        assert_eq!(
+            quote_windows_arg(r"space trailing\"),
+            r#""space trailing\\""#
+        );
         assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
     }
 
     #[test]
     fn autostart_requires_exact_command_match_and_rejects_stale_flags() {
         let mut store = FakeRunKeyStore::default();
-        let exe = PathBuf::from(r"C:\Program Files\MicToggle\mic-toggle.exe");
-        let other_exe = PathBuf::from(r"C:\Old\mic-toggle.exe");
+        let exe = PathBuf::from(r"C:\Program Files\hush-rs\hush-rs.exe");
+        let other_exe = PathBuf::from(r"C:\Old\hush-rs.exe");
 
         // Pre-existing legacy Run value with stale flags must NOT look enabled
-        store.value = Some(r#""C:\Program Files\MicToggle\mic-toggle.exe" --no-sound --all-mics"#.to_string());
+        store.value =
+            Some(r#""C:\Program Files\hush-rs\hush-rs.exe" --no-sound --all-mics"#.to_string());
         assert!(!autostart_matches_expected(&store, &exe, None));
 
         apply_autostart(&mut store, true, &exe, None).unwrap();

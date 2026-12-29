@@ -8,12 +8,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MB_ICONERROR, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -230,7 +229,11 @@ impl TrayController {
         }
     }
 
-    fn on_autostart_result(&mut self, requested_enable: bool, res: Result<(), String>) -> Vec<TrayEffect> {
+    fn on_autostart_result(
+        &mut self,
+        requested_enable: bool,
+        res: Result<(), String>,
+    ) -> Vec<TrayEffect> {
         match res {
             Ok(()) => {
                 self.autostart_enabled = requested_enable;
@@ -293,7 +296,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
         let hinstance: HINSTANCE = hmodule.into();
-        let class_name = w!("MicToggleShiftZWindowClass");
+        let class_name = w!("HushRsWindowClass");
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -303,14 +306,17 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
         };
         if RegisterClassW(&raw const wc) == 0 {
             let err = windows::core::Error::from_thread();
-            show_error_dialog("Mic Toggle", &format!("Failed to register window class: {err}"));
+            show_error_dialog(
+                "hush-rs",
+                &format!("Failed to register window class: {err}"),
+            );
             return Err(err);
         }
 
         let owned_window = OwnedWindow(CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!("Mic Toggle"),
+            w!("hush-rs"),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -332,7 +338,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
                     "Could not register global hotkey {}.\n\nAnother application may already be using it. You can pass --hotkey <keys> (e.g. --hotkey ctrl+shift+z) to choose a different shortcut.",
                     config.hotkey.display()
                 );
-                show_error_dialog("Mic Toggle — Hotkey In Use", &msg);
+                show_error_dialog("hush-rs — Hotkey In Use", &msg);
                 return Err(err);
             }
         };
@@ -340,7 +346,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
         let icons = match TrayIcons::create() {
             Ok(i) => i,
             Err(err) => {
-                show_error_dialog("Mic Toggle", &format!("Failed to create tray icons: {err}"));
+                show_error_dialog("hush-rs", &format!("Failed to create tray icons: {err}"));
                 return Err(err);
             }
         };
@@ -359,7 +365,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
             Ok(m) => m,
             Err(err) => {
                 show_error_dialog(
-                    "Mic Toggle",
+                    "hush-rs",
                     &format!("Failed to initialize Windows Core Audio: {err}"),
                 );
                 return Err(err);
@@ -418,7 +424,11 @@ fn teardown_resources() {
     });
 }
 
-fn apply_tray_icon(res: &Win32Resources, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, view: &TrayView) {
+fn apply_tray_icon(
+    res: &Win32Resources,
+    action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE,
+    view: &TrayView,
+) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: res.hwnd,
@@ -462,8 +472,7 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
             match effect {
                 TrayEffect::ToggleMic => {
                     if let Some(status) = with_resources(|res| res.mic.toggle())
-                        && let Some(next) =
-                            with_controller(|ctrl| ctrl.on_toggle_completed(status))
+                        && let Some(next) = with_controller(|ctrl| ctrl.on_toggle_completed(status))
                     {
                         effects.extend(next);
                     }
@@ -493,9 +502,7 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                         }
                     })
                     .unwrap_or(false);
-                    if let Some(next) =
-                        with_controller(|ctrl| ctrl.on_hotkey_register_result(ok))
-                    {
+                    if let Some(next) = with_controller(|ctrl| ctrl.on_hotkey_register_result(ok)) {
                         effects.extend(next);
                     }
                 }
@@ -512,7 +519,8 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                 TrayEffect::PatchConfig(patch) => {
                     let save_res = with_resources(|res| {
                         let path = res.config_source.path();
-                        config::apply_config_patch(path, patch).map_err(|err| (path.display().to_string(), err))
+                        config::apply_config_patch(path, patch)
+                            .map_err(|err| (path.display().to_string(), err))
                     });
                     if let Some(Err((path_str, err))) = save_res {
                         effects.push(TrayEffect::ShowError(format!(
@@ -533,7 +541,7 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                 }
                 TrayEffect::ShowError(msg) => {
                     // Zero RefCell borrows held while MessageBoxW pumps its modal loop.
-                    show_error_dialog("Mic Toggle", &msg);
+                    show_error_dialog("hush-rs", &msg);
                 }
                 TrayEffect::Quit => {
                     let hwnd = with_resources(|res| res.hwnd);
@@ -555,8 +563,8 @@ fn show_context_menu() {
 
     // Refresh live autostart flag and audio status, build the menu model, then release
     // all RefCell borrows before entering TrackPopupMenu's nested modal message loop.
-    let live_autostart = with_resources(|res| config::is_autostart_enabled(&res.config_source))
-        .unwrap_or(false);
+    let live_autostart =
+        with_resources(|res| config::is_autostart_enabled(&res.config_source)).unwrap_or(false);
     let live_status = with_resources(|res| res.mic.status());
     let hwnd = with_resources(|res| res.hwnd);
 
@@ -799,11 +807,17 @@ mod tests {
         assert!(ctrl.view().tooltip.contains("Shift+Z paused"));
 
         let resume_effects = ctrl.on_menu_command(MenuCommand::PauseHotkey);
-        assert_eq!(resume_effects, vec![TrayEffect::RegisterHotkey(Hotkey::DEFAULT)]);
+        assert_eq!(
+            resume_effects,
+            vec![TrayEffect::RegisterHotkey(Hotkey::DEFAULT)]
+        );
 
         let fail_effects = ctrl.on_hotkey_register_result(false);
         assert!(ctrl.menu_model().hotkey_paused);
-        assert!(matches!(fail_effects.last(), Some(TrayEffect::ShowError(_))));
+        assert!(matches!(
+            fail_effects.last(),
+            Some(TrayEffect::ShowError(_))
+        ));
 
         let ok_effects = ctrl.on_hotkey_register_result(true);
         assert!(!ctrl.menu_model().hotkey_paused);
@@ -826,7 +840,10 @@ mod tests {
         assert_eq!(toggle_effects.len(), 1);
 
         let scope_effects = ctrl.on_menu_command(MenuCommand::ToggleAllMics);
-        assert_eq!(scope_effects[0], TrayEffect::SetAudioScope(MicScope::DefaultDevices));
+        assert_eq!(
+            scope_effects[0],
+            TrayEffect::SetAudioScope(MicScope::DefaultDevices)
+        );
         assert_eq!(
             scope_effects[1],
             TrayEffect::PatchConfig(ConfigPatch::Scope(MicScope::DefaultDevices))
@@ -834,7 +851,11 @@ mod tests {
 
         // Pausing hotkey is transient and must NOT patch config.ini
         let pause_effects = ctrl.on_menu_command(MenuCommand::PauseHotkey);
-        assert!(!pause_effects.iter().any(|e| matches!(e, TrayEffect::PatchConfig(_))));
+        assert!(
+            !pause_effects
+                .iter()
+                .any(|e| matches!(e, TrayEffect::PatchConfig(_)))
+        );
     }
 
     #[test]

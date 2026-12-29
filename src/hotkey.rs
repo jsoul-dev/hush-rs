@@ -85,9 +85,10 @@ impl Hotkey {
                     if vk.is_some() {
                         return Err(format!("multiple keys specified in hotkey '{spec}'"));
                     }
-                    vk = Some(parse_vk(&lower).ok_or_else(|| {
-                        format!("unsupported key '{part}' in hotkey '{spec}'")
-                    })?);
+                    vk =
+                        Some(parse_vk(&lower).ok_or_else(|| {
+                            format!("unsupported key '{part}' in hotkey '{spec}'")
+                        })?);
                 }
             }
         }
@@ -197,7 +198,10 @@ fn vk_display(vk: u32) -> String {
         _ => NAMED_KEYS
             .iter()
             .find(|(_, _, _, code)| *code == vk)
-            .map_or_else(|| format!("0x{vk:02X}"), |(_, label, _, _)| (*label).to_string()),
+            .map_or_else(
+                || format!("0x{vk:02X}"),
+                |(_, label, _, _)| (*label).to_string(),
+            ),
     }
 }
 
@@ -209,7 +213,10 @@ fn vk_to_arg(vk: u32) -> String {
         _ => NAMED_KEYS
             .iter()
             .find(|(_, _, _, code)| *code == vk)
-            .map_or_else(|| format!("0x{vk:02X}"), |(_, _, arg, _)| (*arg).to_string()),
+            .map_or_else(
+                || format!("0x{vk:02X}"),
+                |(_, _, arg, _)| (*arg).to_string(),
+            ),
     }
 }
 

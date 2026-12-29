@@ -3,9 +3,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HDC,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
-};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
 
 use crate::audio::MicState;
 
@@ -50,9 +48,9 @@ fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
     let mut pixels = [0u32; SIZE * SIZE];
 
     let (fg_r, fg_g, fg_b, slash) = match state {
-        MicState::Live => (34.0f32, 211.0, 118.0, false),        // Emerald green
-        MicState::Muted => (239.0f32, 68.0, 68.0, true),         // Crimson red + slash
-        MicState::NoDevice => (148.0f32, 163.0, 184.0, true),    // Slate gray + slash
+        MicState::Live => (34.0f32, 211.0, 118.0, false), // Emerald green
+        MicState::Muted => (239.0f32, 68.0, 68.0, true),  // Crimson red + slash
+        MicState::NoDevice => (148.0f32, 163.0, 184.0, true), // Slate gray + slash
     };
 
     // Supersample 4x4 per pixel for clean anti-aliased edges across DPI scales.

@@ -71,13 +71,12 @@ impl InstanceLock {
             let (user_sid_buf, session_id) = query_current_user_and_session()?;
             let user_sid = (*user_sid_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
 
-            let boundary_name: Vec<u16> = format!("MicToggleShiftZ_Boundary_S{session_id}")
+            let boundary_name: Vec<u16> = format!("HushRs_Boundary_S{session_id}")
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
 
-            let mut boundary =
-                CreateBoundaryDescriptorW(PCWSTR(boundary_name.as_ptr()), 0);
+            let mut boundary = CreateBoundaryDescriptorW(PCWSTR(boundary_name.as_ptr()), 0);
             if boundary.is_invalid() {
                 return Err(windows::core::Error::from_thread());
             }
@@ -90,12 +89,9 @@ impl InstanceLock {
             let mut med_sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
             let mut med_sid_len = SECURITY_MAX_SID_SIZE;
             let med_sid = PSID(med_sid_buf.as_mut_ptr().cast::<core::ffi::c_void>());
-            if let Err(err) = CreateWellKnownSid(
-                WinMediumLabelSid,
-                None,
-                Some(med_sid),
-                &raw mut med_sid_len,
-            ) {
+            if let Err(err) =
+                CreateWellKnownSid(WinMediumLabelSid, None, Some(med_sid), &raw mut med_sid_len)
+            {
                 DeleteBoundaryDescriptor(boundary);
                 return Err(err);
             }
@@ -105,8 +101,7 @@ impl InstanceLock {
                 return Err(err);
             }
 
-            let namespace =
-                CreatePrivateNamespaceW(None, boundary.0, w!("MicToggleShiftZNS"));
+            let namespace = CreatePrivateNamespaceW(None, boundary.0, w!("HushRsNS"));
             if namespace.is_invalid() {
                 let last_err = GetLastError();
                 DeleteBoundaryDescriptor(boundary);
@@ -209,14 +204,14 @@ fn main() -> ExitCode {
                 Ok(None) => return ExitCode::SUCCESS, // Already running in this user session.
                 Err(err) => {
                     tray::show_error_dialog(
-                        "Mic Toggle",
+                        "hush-rs",
                         &format!("Failed to initialize single-instance lock: {err}"),
                     );
                     return ExitCode::FAILURE;
                 }
             };
             let Ok(_com) = ComGuard::init() else {
-                tray::show_error_dialog("Mic Toggle", "Failed to initialize Windows COM audio.");
+                tray::show_error_dialog("hush-rs", "Failed to initialize Windows COM audio.");
                 return ExitCode::FAILURE;
             };
             match tray::run(config, config_source) {
@@ -265,13 +260,13 @@ fn attach_parent_console() {
 
 fn print_help() {
     println!(
-        "mic-toggle — Fast, lightweight Windows microphone mute toggle\n\
+        "hush-rs — Fast, ultra-lightweight Windows microphone mute toggle\n\
          \n\
          USAGE:\n\
-           mic-toggle.exe [OPTIONS]\n\
+           hush-rs.exe [OPTIONS]\n\
          \n\
          Default (no flags): runs silently in the system tray (single instance) using Shift+Z.\n\
-         Settings are saved in %APPDATA%\\MicToggle\\config.ini (Mute All Microphones is ON by default).\n\
+         Settings are saved in %APPDATA%\\hush-rs\\config.ini (Mute All Microphones is ON by default).\n\
          \n\
          OPTIONS:\n\
            --hotkey <KEYS>   Override global hotkey for this run (default: shift+z)\n\

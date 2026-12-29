@@ -1,1 +1,18 @@
+# Rust build artifacts
 /target
+
+# Local agent workflow & audit files (keep out of public repo)
+.agents/
+.impeccable/
+AGENTS.md
+WORKFLOW.md
+security-audit-out/
+.security-audit-runs/
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

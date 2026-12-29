@@ -1,31 +1,31 @@
-# Threat model: mic-toggle
+# Threat model: hush-rs
 <!-- threat-model-format: 1 -->
 
 ## System
-`mic-toggle` is a standalone, native Windows desktop utility written in Rust that toggles the active user's microphone mute state via a global hotkey (`Shift+Z` by default), system tray icon, or one-shot CLI flags. It runs unprivileged at Medium Integrity Level (Medium-IL) in the interactive desktop session with no network listeners, no elevated privileges, and no remote control plane. All files under `src/` ship inside `mic-toggle.exe`; unit tests (`#[cfg(test)]`), `.agents/`, `README.md`, `AGENTS.md`, and `WORKFLOW.md` do not ship.
+`hush-rs` is a standalone, native Windows desktop utility written in Rust that toggles the active user's microphone mute state via a global hotkey (`Shift+Z` by default), system tray icon, or one-shot CLI flags. It runs unprivileged at Medium Integrity Level (Medium-IL) in the interactive desktop session with no network listeners, no elevated privileges, and no remote control plane. All files under `src/` ship inside `hush-rs.exe`; unit tests (`#[cfg(test)]`), documentation, and CI files do not ship.
 
 ## Principals
-- P1 Low-IL sandboxed local process: any untrusted or sandboxed process running at Low Integrity Level (e.g., browser renderer or AppContainer) in the same Windows logon session. Controls: shared kernel object names in `\Sessions\<id>\BaseNamedObjects`, window messages (filtered by UIPI), and files in user-writable shared folders such as `%USERPROFILE%\Downloads` (assumed). Trusted for: nothing.
-- P2 Untrusted launcher or shortcut invoker: a script, shortcut, or external application invoking `mic-toggle.exe` with CLI arguments (assumed). Controls: `argv` flags passed to `mic-toggle.exe`. Trusted for: selecting documented CLI modes and valid hotkey/option flags only.
-- P3 Interactive desktop user (Medium-IL): the local Windows account owner running `mic-toggle.exe`. Controls: keyboard hotkeys, tray clicks/menu selections, Windows audio devices, and `HKCU` registry keys. Trusted for: operating and configuring the utility on their own desktop session.
+- P1 Low-IL sandboxed local process: any untrusted or sandboxed process running at Low Integrity Level (e.g., browser renderer or AppContainer) in the same Windows logon session. Controls: shared kernel object names in `\Sessions\<id>\BaseNamedObjects`, window messages (filtered by UIPI), and files in user-writable shared folders such as `%USERPROFILE%\Downloads`. Trusted for: nothing.
+- P2 Untrusted launcher or shortcut invoker: a script, shortcut, or external application invoking `hush-rs.exe` with CLI arguments. Controls: `argv` flags passed to `hush-rs.exe`. Trusted for: selecting documented CLI modes and valid hotkey/option flags only.
+- P3 Interactive desktop user (Medium-IL): the local Windows account owner running `hush-rs.exe`. Controls: keyboard hotkeys, tray clicks/menu selections, Windows audio devices, `%APPDATA%\hush-rs\config.ini`, and `HKCU` registry keys. Trusted for: operating and configuring the utility on their own desktop session.
 
 ## Assets
 - A1 Microphone mute integrity and availability: the user relies on `Shift+Z` and the tray icon to reliably mute their microphone for privacy and to keep the app startable without silent denial of service.
-- A2 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` command integrity: persisted autostart command line must execute only `mic-toggle.exe` with canonical validated flags.
+- A2 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` command integrity: persisted autostart command line must execute only `hush-rs.exe` with canonical validated flags.
 - A3 Process memory safety: `unsafe` Win32/COM/GDI/WinMM FFI boundaries must not suffer use-after-free, data races, or out-of-bounds memory access.
 
 ## Wanted
-- W1 Low-IL process prevents `mic-toggle.exe` from starting or interferes with its tray window or hotkey state across Windows Mandatory Integrity Control (assumed). Where: S1, S3. Why: silent DoS leaves the user's microphone unmutable when they expect mute protection.
-- W2 Malformed CLI arguments or executable paths break quoting or inject unintended tokens into `HKCU\...\Run` (assumed). Where: S2. Why: persisted startup entries execute automatically on every Windows logon.
-- W3 Memory corruption (use-after-free, data race, null dereference, uninitialized buffer, or dangling `HWND`/COM callback) in `unsafe` Win32/COM/GDI/WinMM code (assumed). Where: S3, S4. Why: process aborts silently in `windows_subsystem = "windows"` release builds and silently disables microphone muting.
+- W1 Low-IL process or another Windows user/session prevents `hush-rs.exe` from starting or interferes with its tray window or hotkey state across Windows Mandatory Integrity Control. Where: S1, S3. Why: silent DoS leaves the user's microphone unmutable when they expect mute protection.
+- W2 Malformed CLI arguments or executable paths break quoting, trigger outbound UNC/SMB authentication, or inject unintended tokens into `HKCU\...\Run` or `config.ini`. Where: S2. Why: persisted startup entries execute automatically on every Windows logon.
+- W3 Memory corruption (use-after-free, data race, null dereference, uninitialized buffer, or dangling `HWND`/COM callback) in `unsafe` Win32/COM/GDI/WinMM code. Where: S3, S4. Why: process aborts silently in `windows_subsystem = "windows"` release builds and silently disables microphone muting.
 
 ## Not wanted
-- N1 Same-user Medium-IL process muting/unmuting the microphone, killing `mic-toggle.exe`, or modifying `HKCU\...\Run` directly.
-  Reason: trusted principal (same integrity level and security boundary as the interactive user). Source: Windows Medium-IL single-user security model (assumed).
+- N1 Same-user Medium-IL process muting/unmuting the microphone, killing `hush-rs.exe`, or modifying `HKCU\...\Run` or `config.ini` directly.
+  Reason: trusted principal (same integrity level and security boundary as the interactive user). Source: Windows Medium-IL single-user security model.
 
 ## Validation
 - V1 Every finding must name the principal (`P1`–`P3`), the concrete input or kernel/Win32 interaction, the crossed boundary or violated `unsafe` invariant, and exact file/line evidence.
-- V2 Run `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the live verification skill in `.agents/skills/verify-mic-toggle/SKILL.md` to confirm fixes without regressions.
+- V2 Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and live verification against the built `hush-rs.exe` release binary to confirm fixes without regressions.
 
 ## Surfaces
 ### S1 Process Startup & Single-Instance Lock
@@ -33,14 +33,14 @@
 - reached by: P1, P2, P3
 - input: `std::env::args()`, Windows session/user token, private namespace state, COM initialization state.
 - invariants:
-  - I1 Single-instance lock uses a per-user, per-session private namespace bound to the current process `TokenUser` SID, session ID (`TokenSessionId`), and `WinMediumLabelSid` so Low-IL processes (`P1`) cannot squat it, other users/sessions cannot collide with it, and duplicate launches exit cleanly. Enforced: `src/main.rs` `InstanceLock::acquire`, `query_current_user_and_session`.
+  - I1 Single-instance lock uses a per-user, per-session private namespace (`HushRsNS` / `HushRs_Boundary_S<session_id>`) bound to the current process `TokenUser` SID, session ID (`TokenSessionId`), and `WinMediumLabelSid` so Low-IL processes (`P1`) cannot squat it, other users/sessions cannot collide with it, and duplicate launches exit cleanly. Enforced: `src/main.rs` `InstanceLock::acquire`, `query_current_user_and_session`.
   - I2 Non-`ERROR_ALREADY_EXISTS` lock failures return `Err` and display an error dialog rather than exiting silently with success. Enforced: `src/main.rs` `InstanceLock::acquire`, `main`.
 - sinks: `OpenProcessToken`, `GetTokenInformation`, `CreatePrivateNamespaceW`, `CoInitializeEx`, process exit status.
 
 ### S2 CLI Parsing, `config.ini` & Windows Run Autostart Persistence
 - paths: `src/config.rs`, `src/hotkey.rs`
 - reached by: P2, P3
-- input: CLI `argv`, `%APPDATA%\MicToggle\config.ini` (or validated local `--config <PATH>`), `std::env::current_exe()`, existing `HKCU\...\Run` `MicToggleShiftZ` string value.
+- input: CLI `argv`, `%APPDATA%\hush-rs\config.ini` (or validated local `--config <PATH>`), `std::env::current_exe()`, existing `HKCU\...\Run` `HushRs` string value.
 - invariants:
   - I3 CLI parser rejects unknown arguments, conflicting flags (`--sound`/`--no-sound`, `--all-mics`/`--default-mic`, multiple modes), tray-only flags in oneshot modes, malformed `+` hotkey strings, modifier-less ordinary typing keys, and unsafe `--config` paths (control chars, UNC, device namespace, directory paths), resolving relative paths to absolute paths. Enforced: `src/config.rs` `parse_args_with_loader`, `validate_custom_config_path`, `src/hotkey.rs` `Hotkey::parse`.
   - I4 `config.ini` reads verify regular-file metadata and cap reads at 64 KiB, strip UTF-8 BOM, fall back to defaults on invalid entries, create initial defaults atomically via `create_new`, and patch only toggled tray fields via a unique `create_new` sibling temp file + atomic `fs::rename` (never leaking per-run CLI overrides or falling back to non-atomic writes). Enforced: `src/config.rs` `load_config`, `ensure_config_exists`, `apply_config_patch`, `save_config`.
@@ -69,4 +69,4 @@
 
 ## Global invariants
 - G1 Build enforces `unsafe_op_in_unsafe_fn`, `unused_must_use = deny`, and `clippy::pedantic` cleanly (`cargo clippy --all-targets -- -D warnings`). Enforced: `Cargo.toml` `[lints]`.
-- G2 Release binary is intended to be installed in a user-private directory (e.g., `%LOCALAPPDATA%\Programs\MicToggle`) rather than shared `Downloads` to avoid DLL search-order planting of `winmm.dll` (assumed). Enforced: `README.md`.
+- G2 Release binary is intended to be installed in a user-private directory (e.g., `%LOCALAPPDATA%\Programs\hush-rs`) rather than shared `Downloads` to avoid DLL search-order planting of `winmm.dll`. Enforced: `README.md`.
