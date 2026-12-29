@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Dual Windows release artifacts**: every release now ships both a per-user, UAC-free **Inno Setup installer** (`hush-rs-vX.Y.Z-windows-x64-setup.exe` with Cut H icon, Start Menu shortcut, and clean Windows Apps uninstaller) and a **Portable ZIP** (`hush-rs-vX.Y.Z-windows-x64-portable.zip`), accompanied by `SHA256SUMS.txt`.
+- **SHA-256 verified built-in updater** (`Updates ▸ Check for Updates Now…` and `Check on Startup`, ON by default): queries GitHub Releases asynchronously over Windows native `WinHTTP` (strict HTTPS + GitHub host allowlist, fail-closed redirect policy), verifies downloaded installers/archives via Windows CNG (`BCrypt`) SHA-256 against `SHA256SUMS.txt`, and supports both Setup wizard launch and atomic NTFS portable binary swaps with rollback.
+- **Automated `CHANGELOG.md` release notes** (`scripts/extract-changelog.ps1` + `.github/workflows/release.yml`): every GitHub Release automatically publishes its exact `CHANGELOG.md` section, SHA-256 checksums, and compare link, and validates that the release tag matches `Cargo.toml`.
+- Added `--update-check` / `--no-update-check` per-run CLI overrides and `check_updates = true` in `config.ini`.
+
+### Changed
+- Updated `autostart::is_enabled()` to accept both unquoted canonical paths and Inno Setup's quoted executable Run entries on spaceless install paths.
+- Refreshed `README.md`, `THREAT-MODEL.md` (Surface S5), and GitHub repository About metadata/topics.
+
 ## [0.2.1] - 2026-12-30
 
 ### Changed
@@ -56,7 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-user, per-session, Medium-IL private namespace single-instance lock (`HushRsNS`).
 - Threat model ([THREAT-MODEL.md](THREAT-MODEL.md)), strict Clippy pedantic lint gate, unit test suite, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...v0.1.2
