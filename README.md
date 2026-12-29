@@ -1,7 +1,7 @@
-# hush-rs
+# shush
 
-[![CI](https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/jsoul-dev/hush-rs)](https://github.com/jsoul-dev/hush-rs/releases)
+[![CI](https://github.com/jsoul-dev/shush/actions/workflows/ci.yml/badge.svg)](https://github.com/jsoul-dev/shush/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jsoul-dev/shush)](https://github.com/jsoul-dev/shush/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#installation)
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-orange.svg)](Cargo.toml)
@@ -23,7 +23,7 @@ Press **`Shift+Z`** anywhere to reliably mute or unmute your microphone(s) — z
   - Subtle non-blocking rising/falling sine chime via in-memory `PlaySoundW` that cleanly preempts on rapid toggles (toggleable in the tray menu).
   - Auto-recovers the tray icon if Windows Explorer restarts (`TaskbarCreated`).
 - **Persistent `config.ini` & UAC-free autostart**:
-  - Saves `Mute All Microphones` and `Sound Feedback` automatically to `%APPDATA%\hush-rs\config.ini`, and supports custom hotkeys by editing `config.ini`.
+  - Saves `Mute All Microphones` and `Sound Feedback` automatically to `%APPDATA%\shush\config.ini`, and supports custom hotkeys by editing `config.ini`.
   - **Start with Windows** uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` — no Administrator rights and no UAC prompt on startup.
   - **Pause Hotkey** stays transient so your hotkey is always active again after a restart.
 - **Hardened single-instance lock**: Enforces strictly one tray instance per Windows user session using a per-user, per-session, Medium-IL Windows Private Namespace (`TokenUser` SID + session ID + `WinMediumLabelSid`).
@@ -35,29 +35,29 @@ Press **`Shift+Z`** anywhere to reliably mute or unmute your microphone(s) — z
 
 ### Option 1: Download Prebuilt Binary (Recommended)
 
-1. Download `hush-rs.exe` (and verify against `SHA256SUMS.txt`) from the [Releases](https://github.com/jsoul-dev/hush-rs/releases) page.
-2. Move `hush-rs.exe` into a dedicated per-user folder such as `%LOCALAPPDATA%\Programs\hush-rs\hush-rs.exe`.
-3. Double-click `hush-rs.exe` to start it silently in the system tray.
+1. Download `shush.exe` (and verify against `SHA256SUMS.txt`) from the [Releases](https://github.com/jsoul-dev/shush/releases) page.
+2. Move `shush.exe` into a dedicated per-user folder such as `%LOCALAPPDATA%\Programs\shush\shush.exe`.
+3. Double-click `shush.exe` to start it silently in the system tray.
 
-> **Security note:** Avoid running `hush-rs.exe` directly from `%USERPROFILE%\Downloads`. Placing it in a private directory such as `%LOCALAPPDATA%\Programs\hush-rs\` prevents Windows DLL search-order planting for `winmm.dll`.
+> **Security note:** Avoid running `shush.exe` directly from `%USERPROFILE%\Downloads`. Placing it in a private directory such as `%LOCALAPPDATA%\Programs\shush\` prevents Windows DLL search-order planting for `winmm.dll`.
 
 ### Option 2: Build from Source
 
 Requires Rust **1.88+** on Windows (`x86_64-pc-windows-msvc`):
 
 ```powershell
-git clone https://github.com/jsoul-dev/hush-rs.git
-cd hush-rs
+git clone https://github.com/jsoul-dev/shush.git
+cd shush
 cargo build --release
 ```
 
-The standalone executable is written to `target\release\hush-rs.exe`.
+The standalone executable is written to `target\release\shush.exe`.
 
 ---
 
 ## Usage
 
-Run `hush-rs.exe` with no arguments to start it silently in the system tray.
+Run `shush.exe` with no arguments to start it silently in the system tray.
 
 ### Tray Icon & Controls
 
@@ -75,12 +75,12 @@ Run `hush-rs.exe` with no arguments to start it silently in the system tray.
 
 ## Configuration (`config.ini`)
 
-On first tray launch, `hush-rs` automatically creates `%APPDATA%\hush-rs\config.ini`:
+On first tray launch, `shush` automatically creates `%APPDATA%\shush\config.ini`:
 
 ```ini
-# hush-rs configuration
+# shush configuration
 # Changes from the tray menu are saved here automatically.
-# Restart hush-rs after editing this file manually.
+# Restart shush after editing this file manually.
 
 hotkey = shift+z
 sound_enabled = true
@@ -88,9 +88,9 @@ mute_all_mics = true
 ```
 
 - Toggling **Sound Feedback** or **Mute All Microphones** in the tray menu atomically patches only that setting in `config.ini` (preserving manual edits and custom hotkeys).
-- To change the global hotkey permanently, edit `hotkey = ...` (for example `ctrl+shift+z`, `alt+m`, `f9`, `pause`, or `ctrl+;`) and restart `hush-rs.exe`.
+- To change the global hotkey permanently, edit `hotkey = ...` (for example `ctrl+shift+z`, `alt+m`, `f9`, `pause`, or `ctrl+;`) and restart `shush.exe`.
 - Explicit CLI flags override `config.ini` **for that single run only** and never overwrite your saved config.
-- `hush-rs` reflects Windows' real live microphone state at startup rather than forcing an old mute state over external changes.
+- `shush` reflects Windows' real live microphone state at startup rather than forcing an old mute state over external changes.
 
 ---
 
@@ -114,20 +114,20 @@ Examples:
 
 ```powershell
 # Check current mute status
-hush-rs.exe --status
+shush.exe --status
 
 # Toggle mute once from a script or stream deck
-hush-rs.exe --toggle
+shush.exe --toggle
 
 # Launch tray with a custom shortcut for this session
-hush-rs.exe --hotkey ctrl+shift+m --no-sound
+shush.exe --hotkey ctrl+shift+m --no-sound
 ```
 
 ---
 
 ## Architecture & Security
 
-`hush-rs` is split into 6 focused modules under `src/`:
+`shush` is split into 6 focused modules under `src/`:
 
 - [`src/main.rs`](src/main.rs) — CLI entry point, COM STA guard, and per-user/per-session Medium-IL `InstanceLock`.
 - [`src/audio.rs`](src/audio.rs) — `MicController` over an internal `CaptureBackend` seam (WASAPI production adapter + in-memory test adapter).

@@ -1,12 +1,12 @@
 [package]
-name = "hush-rs"
+name = "shush"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["jsoul-dev"]
 description = "Fast, ultra-lightweight Windows microphone mute toggle utility (Shift+Z)"
 license = "MIT"
-repository = "https://github.com/jsoul-dev/hush-rs"
+repository = "https://github.com/jsoul-dev/shush"
 readme = "README.md"
 keywords = ["windows", "microphone", "mute", "hotkey", "tray"]
 categories = ["command-line-utilities", "multimedia::audio", "os::windows-apis"]
