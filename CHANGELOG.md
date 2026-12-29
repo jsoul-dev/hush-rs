@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-30
+
+### Changed
+- Enlarged the programmatic system tray microphone icon (~43% taller) and removed its dark circle backdrop so it sits cleanly on transparent dark and light Windows taskbars with per-subpixel premultiplied anti-aliasing.
+- Slightly boosted `NoDevice` slate icon contrast for legibility on both dark and light taskbars.
+- Integrated the **Cut H** symbol directly as the initial `H` in the horizontal README/brand lockups (`hush-rs-lockup-horizontal-*.svg`).
+- Scoped GitHub Actions CI triggers with explicit `paths:` filters (plus `workflow_dispatch`) so docs- and SVG/PNG-only commits skip full Windows Rust builds.
+
 ## [0.1.1] - 2026-12-29
 
 ### Added
@@ -30,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-user, per-session, Medium-IL private namespace single-instance lock (`HushRsNS`).
 - Threat model ([THREAT-MODEL.md](THREAT-MODEL.md)), strict Clippy pedantic lint gate, unit test suite, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jsoul-dev/hush-rs/releases/tag/v0.1.0
