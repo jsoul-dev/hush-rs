@@ -44,4 +44,4 @@ jobs:
 
       - name: Show binary size
         shell: pwsh
-        run: Get-Item target\release\shush.exe | Select-Object Name, Length
+        run: Get-Item target\release\hush-rs.exe | Select-Object Name, Length

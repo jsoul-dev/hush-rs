@@ -296,7 +296,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
         let hinstance: HINSTANCE = hmodule.into();
-        let class_name = w!("ShushWindowClass");
+        let class_name = w!("HushRsWindowClass");
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -306,14 +306,17 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
         };
         if RegisterClassW(&raw const wc) == 0 {
             let err = windows::core::Error::from_thread();
-            show_error_dialog("shush", &format!("Failed to register window class: {err}"));
+            show_error_dialog(
+                "hush-rs",
+                &format!("Failed to register window class: {err}"),
+            );
             return Err(err);
         }
 
         let owned_window = OwnedWindow(CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!("shush"),
+            w!("hush-rs"),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -335,7 +338,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
                     "Could not register global hotkey {}.\n\nAnother application may already be using it. You can pass --hotkey <keys> (e.g. --hotkey ctrl+shift+z) to choose a different shortcut.",
                     config.hotkey.display()
                 );
-                show_error_dialog("shush — Hotkey In Use", &msg);
+                show_error_dialog("hush-rs — Hotkey In Use", &msg);
                 return Err(err);
             }
         };
@@ -343,7 +346,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
         let icons = match TrayIcons::create() {
             Ok(i) => i,
             Err(err) => {
-                show_error_dialog("shush", &format!("Failed to create tray icons: {err}"));
+                show_error_dialog("hush-rs", &format!("Failed to create tray icons: {err}"));
                 return Err(err);
             }
         };
@@ -362,7 +365,7 @@ pub fn run(config: AppConfig, config_source: ConfigSource) -> windows::core::Res
             Ok(m) => m,
             Err(err) => {
                 show_error_dialog(
-                    "shush",
+                    "hush-rs",
                     &format!("Failed to initialize Windows Core Audio: {err}"),
                 );
                 return Err(err);
@@ -538,7 +541,7 @@ fn run_effects(mut effects: Vec<TrayEffect>) {
                 }
                 TrayEffect::ShowError(msg) => {
                     // Zero RefCell borrows held while MessageBoxW pumps its modal loop.
-                    show_error_dialog("shush", &msg);
+                    show_error_dialog("hush-rs", &msg);
                 }
                 TrayEffect::Quit => {
                     let hwnd = with_resources(|res| res.hwnd);

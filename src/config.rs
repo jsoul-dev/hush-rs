@@ -14,7 +14,7 @@ use crate::audio::MicScope;
 use crate::hotkey::Hotkey;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: PCWSTR = w!("Shush");
+const VALUE_NAME: PCWSTR = w!("HushRs");
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -73,9 +73,9 @@ impl AppConfig {
     pub fn to_ini(&self) -> String {
         let mute_all = self.scope == MicScope::AllActiveDevices;
         format!(
-            "# shush configuration\n\
+            "# hush-rs configuration\n\
              # Changes from the tray menu are saved here automatically.\n\
-             # Restart shush after editing this file manually.\n\
+             # Restart hush-rs after editing this file manually.\n\
              \n\
              hotkey = {}\n\
              sound_enabled = {}\n\
@@ -200,13 +200,13 @@ pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
     std::path::absolute(path).map_err(|e| format!("failed to resolve --config path '{raw}': {e}"))
 }
 
-/// Resolves the default user configuration path: `%APPDATA%\shush\config.ini`.
+/// Resolves the default user configuration path: `%APPDATA%\hush-rs\config.ini`.
 #[must_use]
 pub fn default_config_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("shush").join("config.ini");
+        return PathBuf::from(appdata).join("hush-rs").join("config.ini");
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -803,7 +803,7 @@ mod tests {
 
     #[test]
     fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
-        let dir = std::env::temp_dir().join(format!("shush-patch-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hush-rs-patch-test-{}", std::process::id()));
         let path = dir.join("work.cfg");
         let _ = fs::remove_dir_all(&dir);
 
@@ -829,8 +829,8 @@ mod tests {
     fn quotes_windows_arguments_safely() {
         assert_eq!(quote_windows_arg("simple"), "simple");
         assert_eq!(
-            quote_windows_arg(r"C:\Program Files\shush\shush.exe"),
-            r#""C:\Program Files\shush\shush.exe""#
+            quote_windows_arg(r"C:\Program Files\hush-rs\hush-rs.exe"),
+            r#""C:\Program Files\hush-rs\hush-rs.exe""#
         );
         assert_eq!(quote_windows_arg("has\ttab"), "\"has\ttab\"");
         assert_eq!(quote_windows_arg(r"trailing\"), r"trailing\");
@@ -844,12 +844,12 @@ mod tests {
     #[test]
     fn autostart_requires_exact_command_match_and_rejects_stale_flags() {
         let mut store = FakeRunKeyStore::default();
-        let exe = PathBuf::from(r"C:\Program Files\shush\shush.exe");
-        let other_exe = PathBuf::from(r"C:\Old\shush.exe");
+        let exe = PathBuf::from(r"C:\Program Files\hush-rs\hush-rs.exe");
+        let other_exe = PathBuf::from(r"C:\Old\hush-rs.exe");
 
         // Pre-existing legacy Run value with stale flags must NOT look enabled
         store.value =
-            Some(r#""C:\Program Files\shush\shush.exe" --no-sound --all-mics"#.to_string());
+            Some(r#""C:\Program Files\hush-rs\hush-rs.exe" --no-sound --all-mics"#.to_string());
         assert!(!autostart_matches_expected(&store, &exe, None));
 
         apply_autostart(&mut store, true, &exe, None).unwrap();
