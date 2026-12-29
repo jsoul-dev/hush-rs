@@ -1,13 +1,23 @@
-# hush-rs
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/hush-rs-lockup-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/hush-rs-lockup-horizontal-color.svg">
+    <img alt="hush-rs" src="assets/logo/hush-rs-lockup-horizontal-color.svg" width="320">
+  </picture>
+</p>
 
-[![CI](https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/jsoul-dev/hush-rs)](https://github.com/jsoul-dev/hush-rs/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#installation)
-[![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-orange.svg)](Cargo.toml)
+<p align="center">
+  <a href="https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml"><img src="https://github.com/jsoul-dev/hush-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/jsoul-dev/hush-rs/releases"><img src="https://img.shields.io/github/v/release/jsoul-dev/hush-rs" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg" alt="Platform: Windows"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.88-orange.svg" alt="MSRV: 1.88"></a>
+</p>
 
-A fast, ultra-lightweight (~200 KB) native Windows microphone mute toggle written in Rust.
-Press **`Shift+Z`** anywhere to reliably mute or unmute your microphone(s) — zero polling, zero background worker threads, zero UAC prompts, and zero external runtimes.
+<p align="center">
+  A fast, ultra-lightweight (~200 KB) native Windows microphone mute toggle written in Rust.<br/>
+  Press <strong><code>Shift+Z</code></strong> anywhere to reliably mute or unmute your microphone(s) — zero polling, zero background worker threads, zero UAC prompts, and zero external runtimes.
+</p>
 
 ---
 

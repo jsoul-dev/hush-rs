@@ -1,0 +1,7 @@
+<svg fill="#000000" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title"><title>hush-rs symbol</title>
+  <title id="title">hush-rs logo symbol</title>
+  <g id="symbol">
+    <path fill="#000000" d="M 40 28 H 74 V 106 H 89 L 133 150 H 74 V 228 H 40 A 12 12 0 0 1 28 216 V 40 A 12 12 0 0 1 40 28 Z"/>
+    <path fill="#000000" d="M 182 28 H 216 A 12 12 0 0 1 228 40 V 216 A 12 12 0 0 1 216 228 H 182 V 150 H 167 L 123 106 H 182 V 28 Z"/>
+  </g>
+</svg>
