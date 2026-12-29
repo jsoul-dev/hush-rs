@@ -7,7 +7,6 @@ use crate::sound::{Cue, SoundConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuCommand {
-    Toggle,
     ChangeHotkey,
     PauseHotkey,
     SetMode(HotkeyMode),
@@ -38,10 +37,11 @@ pub(super) struct TrayView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MenuModel {
     pub header: String,
-    pub toggle_label: String,
+    pub mode_label: String,
     pub change_hotkey_label: String,
     pub hotkey_paused: bool,
     pub mode: HotkeyMode,
+    pub sound_label: String,
     pub sound_enabled: bool,
     pub sound_volume: u8,
     pub mute_sound_label: String,
@@ -50,6 +50,7 @@ pub(super) struct MenuModel {
     pub osd_enabled: bool,
     pub all_mics: bool,
     pub autostart_enabled: bool,
+    pub version_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,12 +164,23 @@ impl TrayController {
             (None, MicState::Muted) => format!("Mic: MUTED{mode_tag}"),
         };
 
+        let mode_label = match self.config.mode {
+            HotkeyMode::Toggle => "Mode (Toggle)".to_string(),
+            HotkeyMode::PushToTalk => "Mode (Push-to-Talk)".to_string(),
+        };
+        let sound_label = if self.config.sound_enabled {
+            format!("Sound ({}%)", self.config.sound_volume)
+        } else {
+            "Sound (Off)".to_string()
+        };
+
         MenuModel {
             header,
-            toggle_label: format!("Toggle Mic ({})", self.config.hotkey.display()),
-            change_hotkey_label: format!("Change Hotkey ({})…", self.config.hotkey.display()),
+            mode_label,
+            change_hotkey_label: format!("Hotkey: {}…", self.config.hotkey.display()),
             hotkey_paused: !self.hotkey_active,
             mode: self.config.mode,
+            sound_label,
             sound_enabled: self.config.sound_enabled,
             sound_volume: self.config.sound_volume,
             mute_sound_label: format_sound_item_label(
@@ -184,6 +196,7 @@ impl TrayController {
             osd_enabled: self.config.osd_enabled,
             all_mics: self.config.scope == MicScope::AllActiveDevices,
             autostart_enabled: self.autostart_enabled,
+            version_label: format!("hush-rs v{}", env!("CARGO_PKG_VERSION")),
         }
     }
 
@@ -345,7 +358,6 @@ impl TrayController {
 
     pub(super) fn on_menu_command(&mut self, cmd: MenuCommand) -> Vec<TrayEffect> {
         match cmd {
-            MenuCommand::Toggle => self.on_manual_toggle(),
             MenuCommand::ChangeHotkey => {
                 let mut effects = Vec::new();
                 if self.ptt_held || self.ptt_release_pending {

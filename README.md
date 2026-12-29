@@ -85,7 +85,7 @@ Run `hush-rs.exe` with no arguments to start it silently in the system tray.
 | **Red slashed mic icon** | Microphone(s) **MUTED** |
 | **Gray slashed mic icon** | No active capture device found |
 | **`Shift+Z`** (or custom hotkey) / **Left-click** | Toggle mic (or hold to talk in Push-to-Talk mode) |
-| **Right-click** | Open menu: status header, `Toggle Mic`, `Change Hotkey…`, `Pause Hotkey`, `Mode ▸` (`Toggle` / `Push-to-Talk`), `Sound ▸` (toggle, `Volume ▸`, custom Mute/Unmute `.wav`, reset), `Show On-Screen Status`, `Mute All Microphones`, `Start with Windows`, `Quit` |
+| **Right-click** | Open menu: status header, `Mode (Toggle/Push-to-Talk) ▸`, `Hotkey: …`, `Pause Hotkey`, `Sound (50%) ▸` (toggle, `Volume ▸`, custom Mute/Unmute `.wav`, reset), `Show On-Screen Status`, `Mute All Microphones`, `Start with Windows`, version label, `Quit` |
 
 > **Tip about `Shift+Z`:** Because `Shift+Z` is registered globally so toggling your mic doesn't type `Z` into chats or games, use **Pause Hotkey**, press **Caps Lock + `z`**, or click **Change Hotkey…** in the tray menu to bind any key or mouse side button you prefer.
 

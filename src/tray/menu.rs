@@ -11,7 +11,6 @@ use crate::hotkey::HotkeyMode;
 use super::controller::{MenuCommand, MenuModel};
 use super::to_wide_null;
 
-const CMD_TOGGLE: usize = 1001;
 const CMD_CHANGE_HOTKEY: usize = 1002;
 const CMD_PAUSE_HOTKEY: usize = 1003;
 const CMD_MODE_TOGGLE: usize = 1004;
@@ -31,7 +30,6 @@ const CMD_EXIT: usize = 1017;
 
 fn command_from_id(id: usize) -> Option<MenuCommand> {
     match id {
-        CMD_TOGGLE => Some(MenuCommand::Toggle),
         CMD_CHANGE_HOTKEY => Some(MenuCommand::ChangeHotkey),
         CMD_PAUSE_HOTKEY => Some(MenuCommand::PauseHotkey),
         CMD_MODE_TOGGLE => Some(MenuCommand::SetMode(HotkeyMode::Toggle)),
@@ -56,18 +54,11 @@ pub(super) fn display_popup_menu(hwnd: HWND, model: &MenuModel) -> Option<MenuCo
     unsafe {
         let menu = CreatePopupMenu().ok()?;
 
+        // Header: live microphone status
         append_menu_item(menu, MF_STRING | MF_GRAYED, 0, &model.header);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        append_menu_item(menu, MF_STRING, CMD_TOGGLE, &model.toggle_label);
-        append_menu_item(
-            menu,
-            MF_STRING,
-            CMD_CHANGE_HOTKEY,
-            &model.change_hotkey_label,
-        );
-        append_check_item(menu, CMD_PAUSE_HOTKEY, "Pause Hotkey", model.hotkey_paused);
-
+        // Group 1: Mode & Hotkey controls
         if let Ok(mode_menu) = CreatePopupMenu() {
             append_check_item(
                 mode_menu,
@@ -81,11 +72,19 @@ pub(super) fn display_popup_menu(hwnd: HWND, model: &MenuModel) -> Option<MenuCo
                 "Push-to-Talk",
                 model.mode == HotkeyMode::PushToTalk,
             );
-            append_submenu(menu, mode_menu, "Mode");
+            append_submenu(menu, mode_menu, &model.mode_label);
         }
+        append_menu_item(
+            menu,
+            MF_STRING,
+            CMD_CHANGE_HOTKEY,
+            &model.change_hotkey_label,
+        );
+        append_check_item(menu, CMD_PAUSE_HOTKEY, "Pause Hotkey", model.hotkey_paused);
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        // Group 2: Audio feedback, overlay, scope & startup
         if let Ok(sound_menu) = CreatePopupMenu() {
             append_check_item(sound_menu, CMD_SOUND, "Sound Feedback", model.sound_enabled);
 
@@ -123,7 +122,7 @@ pub(super) fn display_popup_menu(hwnd: HWND, model: &MenuModel) -> Option<MenuCo
                 "Reset to Default Sounds",
             );
 
-            append_submenu(menu, sound_menu, "Sound");
+            append_submenu(menu, sound_menu, &model.sound_label);
         }
 
         append_check_item(menu, CMD_OSD, "Show On-Screen Status", model.osd_enabled);
@@ -136,6 +135,9 @@ pub(super) fn display_popup_menu(hwnd: HWND, model: &MenuModel) -> Option<MenuCo
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        // Footer: version & exit
+        append_menu_item(menu, MF_STRING | MF_GRAYED, 0, &model.version_label);
         append_menu_item(menu, MF_STRING, CMD_EXIT, "Quit");
 
         let mut pt = POINT::default();
