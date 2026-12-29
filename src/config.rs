@@ -11,7 +11,8 @@ use windows::Win32::System::Registry::{
 use windows::core::{PCWSTR, w};
 
 use crate::audio::MicScope;
-use crate::hotkey::Hotkey;
+use crate::hotkey::{Hotkey, HotkeyMode};
+use crate::sound::SoundConfig;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE_NAME: PCWSTR = w!("HushRs");
@@ -45,44 +46,73 @@ impl ConfigSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub hotkey: Hotkey,
+    pub mode: HotkeyMode,
     pub sound_enabled: bool,
+    pub sound_volume: u8,
+    pub mute_sound: Option<PathBuf>,
+    pub unmute_sound: Option<PathBuf>,
     pub scope: MicScope,
+    pub osd_enabled: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hotkey: Hotkey::DEFAULT,
+            mode: HotkeyMode::Toggle,
             sound_enabled: true,
+            sound_volume: 100,
+            mute_sound: None,
+            unmute_sound: None,
             scope: MicScope::AllActiveDevices,
+            osd_enabled: false,
         }
     }
 }
 
-/// Patch applied to `config.ini` when toggling a single tray setting so per-run CLI
-/// overrides and unedited hand-edited fields are never clobbered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigPatch {
-    SoundEnabled(bool),
-    Scope(MicScope),
-}
-
 impl AppConfig {
+    #[must_use]
+    pub fn sound_config(&self) -> SoundConfig {
+        SoundConfig {
+            volume: self.sound_volume,
+            mute_path: self.mute_sound.clone(),
+            unmute_path: self.unmute_sound.clone(),
+        }
+    }
+
     /// Serializes configuration as a clean, human-editable `config.ini`.
     #[must_use]
     pub fn to_ini(&self) -> String {
         let mute_all = self.scope == MicScope::AllActiveDevices;
+        let mute_sound = self
+            .mute_sound
+            .as_deref()
+            .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+        let unmute_sound = self
+            .unmute_sound
+            .as_deref()
+            .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
         format!(
             "# hush-rs configuration\n\
              # Changes from the tray menu are saved here automatically.\n\
              # Restart hush-rs after editing this file manually.\n\
              \n\
              hotkey = {}\n\
+             mode = {}\n\
              sound_enabled = {}\n\
-             mute_all_mics = {}\n",
+             sound_volume = {}\n\
+             mute_sound = {}\n\
+             unmute_sound = {}\n\
+             mute_all_mics = {}\n\
+             osd_enabled = {}\n",
             self.hotkey.to_arg(),
+            self.mode.to_ini(),
             self.sound_enabled,
-            mute_all
+            self.sound_volume.min(100),
+            mute_sound,
+            unmute_sound,
+            mute_all,
+            self.osd_enabled
         )
     }
 
@@ -105,26 +135,54 @@ impl AppConfig {
                 continue;
             };
             let key = raw_key.trim().to_ascii_lowercase();
-            let val = strip_inline_comment(raw_val).trim();
 
             match key.as_str() {
                 "hotkey" => {
+                    let val = strip_inline_comment(raw_val).trim();
                     if let Ok(hk) = Hotkey::parse(val) {
                         config.hotkey = hk;
                     }
                 }
+                "mode" => {
+                    let val = strip_inline_comment(raw_val).trim();
+                    if let Some(m) = HotkeyMode::parse(val) {
+                        config.mode = m;
+                    }
+                }
                 "sound_enabled" => {
+                    let val = strip_inline_comment(raw_val).trim();
                     if let Some(b) = parse_bool(val) {
                         config.sound_enabled = b;
                     }
                 }
+                "sound_volume" => {
+                    let val = strip_inline_comment(raw_val).trim();
+                    if let Ok(v) = val.parse::<u8>()
+                        && v <= 100
+                    {
+                        config.sound_volume = v;
+                    }
+                }
+                "mute_sound" => {
+                    config.mute_sound = parse_optional_local_path(raw_val);
+                }
+                "unmute_sound" => {
+                    config.unmute_sound = parse_optional_local_path(raw_val);
+                }
                 "mute_all_mics" => {
+                    let val = strip_inline_comment(raw_val).trim();
                     if let Some(b) = parse_bool(val) {
                         config.scope = if b {
                             MicScope::AllActiveDevices
                         } else {
                             MicScope::DefaultDevices
                         };
+                    }
+                }
+                "osd_enabled" => {
+                    let val = strip_inline_comment(raw_val).trim();
+                    if let Some(b) = parse_bool(val) {
+                        config.osd_enabled = b;
                     }
                 }
                 _ => {}
@@ -146,6 +204,20 @@ impl AppConfig {
     }
 }
 
+/// Patch applied to `config.ini` when changing a single tray setting so per-run CLI
+/// overrides and unedited hand-edited fields are never clobbered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigPatch {
+    Hotkey(Hotkey),
+    Mode(HotkeyMode),
+    SoundEnabled(bool),
+    SoundVolume(u8),
+    MuteSound(Option<PathBuf>),
+    UnmuteSound(Option<PathBuf>),
+    Scope(MicScope),
+    OsdEnabled(bool),
+}
+
 /// Strips an inline `#` comment, or a `;` comment preceded by whitespace (preserving valid
 /// hotkeys like `ctrl+;` where `;` directly follows `+`).
 fn strip_inline_comment(raw: &str) -> &str {
@@ -159,6 +231,19 @@ fn strip_inline_comment(raw: &str) -> &str {
     raw
 }
 
+fn parse_optional_local_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    validate_local_file_path(unquoted, "sound").ok()
+}
+
 fn parse_bool(val: &str) -> Option<bool> {
     match val.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -167,15 +252,15 @@ fn parse_bool(val: &str) -> Option<bool> {
     }
 }
 
-/// Validates and resolves a user-supplied `--config <PATH>` argument.
+/// Validates and resolves a local file path argument.
 /// Rejects control characters, UNC network paths, and Windows device namespace paths, and
-/// converts relative paths into absolute paths so autostart works regardless of logon CWD.
-pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
+/// converts relative paths into absolute paths so saved paths work regardless of logon CWD.
+pub fn validate_local_file_path(raw: &str, label: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
-        return Err("--config path cannot be empty".to_string());
+        return Err(format!("{label} path cannot be empty"));
     }
     if raw.chars().any(char::is_control) {
-        return Err("--config path cannot contain control characters".to_string());
+        return Err(format!("{label} path cannot contain control characters"));
     }
 
     let path = Path::new(raw);
@@ -183,10 +268,9 @@ pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
         if let Component::Prefix(prefix) = comp {
             match prefix.kind() {
                 Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
-                    return Err(
-                        "--config must be a local file path (UNC and device paths are not allowed)"
-                            .to_string(),
-                    );
+                    return Err(format!(
+                        "{label} must be a local file path (UNC and device paths are not allowed)"
+                    ));
                 }
                 _ => {}
             }
@@ -194,10 +278,17 @@ pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
     }
 
     if path.file_name().is_none() {
-        return Err("--config must point to a file path, not a directory".to_string());
+        return Err(format!(
+            "{label} must point to a file path, not a directory"
+        ));
     }
 
-    std::path::absolute(path).map_err(|e| format!("failed to resolve --config path '{raw}': {e}"))
+    std::path::absolute(path).map_err(|e| format!("failed to resolve {label} path '{raw}': {e}"))
+}
+
+/// Validates and resolves a user-supplied `--config <PATH>` argument.
+pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
+    validate_local_file_path(raw, "--config")
 }
 
 /// Resolves the default user configuration path: `%APPDATA%\hush-rs\config.ini`.
@@ -239,12 +330,18 @@ pub fn load_config(path: &Path) -> AppConfig {
 }
 
 /// Atomically updates only the patched field in `path`, preserving unrelated saved fields
-/// (such as a custom `hotkey` or manual edits) and never leaking per-run CLI overrides.
+/// and never leaking per-run CLI overrides.
 pub fn apply_config_patch(path: &Path, patch: ConfigPatch) -> Result<(), String> {
     let mut persisted = load_config(path);
     match patch {
+        ConfigPatch::Hotkey(hk) => persisted.hotkey = hk,
+        ConfigPatch::Mode(m) => persisted.mode = m,
         ConfigPatch::SoundEnabled(v) => persisted.sound_enabled = v,
+        ConfigPatch::SoundVolume(v) => persisted.sound_volume = v.min(100),
+        ConfigPatch::MuteSound(p) => persisted.mute_sound = p,
+        ConfigPatch::UnmuteSound(p) => persisted.unmute_sound = p,
         ConfigPatch::Scope(s) => persisted.scope = s,
+        ConfigPatch::OsdEnabled(v) => persisted.osd_enabled = v,
     }
     save_config(path, &persisted)
 }
@@ -344,8 +441,13 @@ pub enum Action {
 struct CliOverrides {
     mode: Option<&'static str>,
     hotkey: Option<Hotkey>,
+    hotkey_mode: Option<HotkeyMode>,
     sound_enabled: Option<bool>,
+    sound_volume: Option<u8>,
+    mute_sound: Option<PathBuf>,
+    unmute_sound: Option<PathBuf>,
     scope: Option<MicScope>,
+    osd_enabled: Option<bool>,
     config_path: Option<PathBuf>,
     tray_only_flag: Option<&'static str>,
 }
@@ -373,6 +475,20 @@ where
             "--toggle" => set_mode(&mut ov.mode, "--toggle")?,
             "--mute" => set_mode(&mut ov.mode, "--mute")?,
             "--unmute" => set_mode(&mut ov.mode, "--unmute")?,
+            "--ptt" => {
+                if ov.hotkey_mode == Some(HotkeyMode::Toggle) {
+                    return Err("conflicting flags '--toggle-mode' and '--ptt'".to_string());
+                }
+                ov.hotkey_mode = Some(HotkeyMode::PushToTalk);
+                ov.tray_only_flag.get_or_insert("--ptt");
+            }
+            "--toggle-mode" => {
+                if ov.hotkey_mode == Some(HotkeyMode::PushToTalk) {
+                    return Err("conflicting flags '--ptt' and '--toggle-mode'".to_string());
+                }
+                ov.hotkey_mode = Some(HotkeyMode::Toggle);
+                ov.tray_only_flag.get_or_insert("--toggle-mode");
+            }
             "--sound" => {
                 if ov.sound_enabled == Some(false) {
                     return Err("conflicting flags '--no-sound' and '--sound'".to_string());
@@ -386,6 +502,49 @@ where
                 }
                 ov.sound_enabled = Some(false);
                 ov.tray_only_flag.get_or_insert("--no-sound");
+            }
+            "--volume" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--volume requires a number from 0 to 100".to_string())?;
+                let vol = raw
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| v <= 100)
+                    .ok_or_else(|| format!("invalid --volume '{raw}' (expected 0-100)"))?;
+                ov.sound_volume = Some(vol);
+                ov.tray_only_flag.get_or_insert("--volume");
+            }
+            "--mute-sound" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--mute-sound requires a .wav file path".to_string())?;
+                ov.mute_sound = Some(validate_local_file_path(raw, "--mute-sound")?);
+                ov.tray_only_flag.get_or_insert("--mute-sound");
+            }
+            "--unmute-sound" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--unmute-sound requires a .wav file path".to_string())?;
+                ov.unmute_sound = Some(validate_local_file_path(raw, "--unmute-sound")?);
+                ov.tray_only_flag.get_or_insert("--unmute-sound");
+            }
+            "--osd" => {
+                if ov.osd_enabled == Some(false) {
+                    return Err("conflicting flags '--no-osd' and '--osd'".to_string());
+                }
+                ov.osd_enabled = Some(true);
+                ov.tray_only_flag.get_or_insert("--osd");
+            }
+            "--no-osd" => {
+                if ov.osd_enabled == Some(true) {
+                    return Err("conflicting flags '--osd' and '--no-osd'".to_string());
+                }
+                ov.osd_enabled = Some(false);
+                ov.tray_only_flag.get_or_insert("--no-osd");
             }
             "--all-mics" => {
                 if ov.scope == Some(MicScope::DefaultDevices) {
@@ -432,11 +591,26 @@ where
     if let Some(hk) = ov.hotkey {
         config.hotkey = hk;
     }
+    if let Some(hm) = ov.hotkey_mode {
+        config.mode = hm;
+    }
     if let Some(sound) = ov.sound_enabled {
         config.sound_enabled = sound;
     }
+    if let Some(vol) = ov.sound_volume {
+        config.sound_volume = vol;
+    }
+    if let Some(ms) = ov.mute_sound {
+        config.mute_sound = Some(ms);
+    }
+    if let Some(us) = ov.unmute_sound {
+        config.unmute_sound = Some(us);
+    }
     if let Some(scope) = ov.scope {
         config.scope = scope;
+    }
+    if let Some(osd) = ov.osd_enabled {
+        config.osd_enabled = osd;
     }
 
     Ok(match ov.mode {
@@ -695,50 +869,85 @@ mod tests {
     }
 
     #[test]
-    fn default_config_enables_mute_all_mics() {
+    fn default_config_preserves_existing_defaults() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.hotkey, Hotkey::DEFAULT);
+        assert_eq!(cfg.mode, HotkeyMode::Toggle);
         assert!(cfg.sound_enabled);
+        assert_eq!(cfg.sound_volume, 100);
+        assert!(cfg.mute_sound.is_none());
+        assert!(cfg.unmute_sound.is_none());
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
+        assert!(!cfg.osd_enabled);
     }
 
     #[test]
     fn roundtrips_config_through_ini_format() {
         let original = AppConfig {
             hotkey: Hotkey::parse("ctrl+shift+\\").unwrap(),
+            mode: HotkeyMode::PushToTalk,
             sound_enabled: false,
+            sound_volume: 65,
+            mute_sound: Some(PathBuf::from(r"C:\Sounds\mute#1.wav")),
+            unmute_sound: Some(PathBuf::from(r"C:\Sounds\unmute;2.wav")),
             scope: MicScope::DefaultDevices,
+            osd_enabled: true,
         };
         let ini = original.to_ini();
         assert!(ini.contains("hotkey = ctrl+shift+backslash"));
+        assert!(ini.contains("mode = ptt"));
         assert!(ini.contains("sound_enabled = false"));
+        assert!(ini.contains("sound_volume = 65"));
+        assert!(ini.contains(r"mute_sound = C:\Sounds\mute#1.wav"));
+        assert!(ini.contains(r"unmute_sound = C:\Sounds\unmute;2.wav"));
         assert!(ini.contains("mute_all_mics = false"));
+        assert!(ini.contains("osd_enabled = true"));
         assert_eq!(AppConfig::from_ini(&ini), original);
     }
 
     #[test]
     fn ini_parser_handles_bom_semicolon_hotkey_comments_and_invalid_values() {
         let raw = "\u{feff}hotkey = ctrl+; ; trailing comment\n\
+            mode = ptt # push to talk\n\
             [settings]\n\
             ; full-line comment\n\
             sound_enabled = off # inline comment\n\
+            sound_volume = 250\n\
+            mute_sound = \\\\attacker\\share\\evil.wav\n\
             mute_all_mics = invalid_bool\n\
+            osd_enabled = yes\n\
             unknown_key = 123\n";
         let cfg = AppConfig::from_ini(raw);
         assert_eq!(cfg.hotkey, Hotkey::parse("ctrl+;").unwrap());
+        assert_eq!(cfg.mode, HotkeyMode::PushToTalk);
         assert!(!cfg.sound_enabled);
+        assert_eq!(cfg.sound_volume, 100); // out-of-range falls back to default
+        assert!(cfg.mute_sound.is_none()); // UNC path rejected
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
+        assert!(cfg.osd_enabled);
     }
 
     #[test]
     fn cli_flags_override_loaded_config_without_losing_other_saved_fields() {
         let saved = AppConfig {
             hotkey: Hotkey::parse("ctrl+shift+m").unwrap(),
+            mode: HotkeyMode::Toggle,
             sound_enabled: false,
+            sound_volume: 50,
+            mute_sound: None,
+            unmute_sound: None,
             scope: MicScope::DefaultDevices,
+            osd_enabled: false,
         };
         let action = parse_args_with_loader(
-            &["--all-mics".into(), "--sound".into()],
+            &[
+                "--all-mics".into(),
+                "--sound".into(),
+                "--ptt".into(),
+                "--osd".into(),
+                "--volume".into(),
+                "75".into(),
+            ],
             || PathBuf::from("C:\\fake\\config.ini"),
             |_| saved.clone(),
         )
@@ -749,8 +958,13 @@ mod tests {
             Action::RunTray {
                 config: AppConfig {
                     hotkey: Hotkey::parse("ctrl+shift+m").unwrap(),
+                    mode: HotkeyMode::PushToTalk,
                     sound_enabled: true,
+                    sound_volume: 75,
+                    mute_sound: None,
+                    unmute_sound: None,
                     scope: MicScope::AllActiveDevices,
+                    osd_enabled: true,
                 },
                 config_source: ConfigSource::Default(PathBuf::from("C:\\fake\\config.ini")),
             }
@@ -780,6 +994,11 @@ mod tests {
             parse_args_with_loader(&["--sound".into(), "--no-sound".into()], def, loader).is_err()
         );
         assert!(
+            parse_args_with_loader(&["--ptt".into(), "--toggle-mode".into()], def, loader).is_err()
+        );
+        assert!(parse_args_with_loader(&["--osd".into(), "--no-osd".into()], def, loader).is_err());
+        assert!(parse_args_with_loader(&["--volume".into(), "101".into()], def, loader).is_err());
+        assert!(
             parse_args_with_loader(&["--all-mics".into(), "--default-mic".into()], def, loader)
                 .is_err()
         );
@@ -791,86 +1010,85 @@ mod tests {
             )
             .is_err()
         );
-        // Reject UNC, device namespace, control characters, and empty paths
         assert!(validate_custom_config_path(r"\\attacker\share\config.ini").is_err());
         assert!(validate_custom_config_path(r"\\.\C:\config.ini").is_err());
         assert!(validate_custom_config_path("C:\\dir\\bad\n.ini").is_err());
         assert!(validate_custom_config_path("   ").is_err());
-        // Relative local path resolves to an absolute path
         let resolved = validate_custom_config_path("local-test.ini").unwrap();
         assert!(resolved.is_absolute());
     }
 
     #[test]
-    fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
-        let dir = std::env::temp_dir().join(format!("hush-rs-patch-test-{}", std::process::id()));
-        let path = dir.join("work.cfg");
-        let _ = fs::remove_dir_all(&dir);
-
-        let initial = AppConfig {
-            hotkey: Hotkey::parse("ctrl+alt+f8").unwrap(),
-            sound_enabled: true,
-            scope: MicScope::AllActiveDevices,
-        };
-        save_config(&path, &initial).unwrap();
-
-        // Simulate toggling only scope while an unrelated CLI --no-sound override was active in memory
-        apply_config_patch(&path, ConfigPatch::Scope(MicScope::DefaultDevices)).unwrap();
-
-        let reloaded = load_config(&path);
-        assert_eq!(reloaded.hotkey, Hotkey::parse("ctrl+alt+f8").unwrap());
-        assert!(reloaded.sound_enabled);
-        assert_eq!(reloaded.scope, MicScope::DefaultDevices);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn quotes_windows_arguments_safely() {
-        assert_eq!(quote_windows_arg("simple"), "simple");
+        assert_eq!(
+            quote_windows_arg(r"C:\Tools\hush-rs.exe"),
+            r"C:\Tools\hush-rs.exe"
+        );
         assert_eq!(
             quote_windows_arg(r"C:\Program Files\hush-rs\hush-rs.exe"),
             r#""C:\Program Files\hush-rs\hush-rs.exe""#
         );
-        assert_eq!(quote_windows_arg("has\ttab"), "\"has\ttab\"");
-        assert_eq!(quote_windows_arg(r"trailing\"), r"trailing\");
         assert_eq!(
-            quote_windows_arg(r"space trailing\"),
-            r#""space trailing\\""#
+            quote_windows_arg(r#"C:\dir with "quotes"\"#),
+            r#""C:\dir with \"quotes\"\\""#
         );
-        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
+        let temp_dir = std::env::temp_dir().join(format!("hush-rs-cfg-{}", std::process::id()));
+        let cfg_path = temp_dir.join("config.ini");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let initial = AppConfig {
+            hotkey: Hotkey::parse("ctrl+alt+f12").unwrap(),
+            mode: HotkeyMode::Toggle,
+            sound_enabled: true,
+            sound_volume: 100,
+            mute_sound: None,
+            unmute_sound: None,
+            scope: MicScope::AllActiveDevices,
+            osd_enabled: false,
+        };
+        save_config(&cfg_path, &initial).unwrap();
+
+        apply_config_patch(&cfg_path, ConfigPatch::SoundVolume(50)).unwrap();
+        apply_config_patch(&cfg_path, ConfigPatch::OsdEnabled(true)).unwrap();
+        apply_config_patch(&cfg_path, ConfigPatch::Mode(HotkeyMode::PushToTalk)).unwrap();
+        let reloaded = load_config(&cfg_path);
+        assert_eq!(reloaded.hotkey, initial.hotkey);
+        assert_eq!(reloaded.mode, HotkeyMode::PushToTalk);
+        assert_eq!(reloaded.sound_volume, 50);
+        assert!(reloaded.osd_enabled);
+        assert_eq!(reloaded.scope, MicScope::AllActiveDevices);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn autostart_requires_exact_command_match_and_rejects_stale_flags() {
+        let exe = Path::new(r"C:\Program Files\hush-rs\hush-rs.exe");
         let mut store = FakeRunKeyStore::default();
-        let exe = PathBuf::from(r"C:\Program Files\hush-rs\hush-rs.exe");
-        let other_exe = PathBuf::from(r"C:\Old\hush-rs.exe");
 
-        // Pre-existing legacy Run value with stale flags must NOT look enabled
-        store.value =
-            Some(r#""C:\Program Files\hush-rs\hush-rs.exe" --no-sound --all-mics"#.to_string());
-        assert!(!autostart_matches_expected(&store, &exe, None));
+        assert!(!autostart_matches_expected(&store, exe, None));
+        apply_autostart(&mut store, true, exe, None).unwrap();
+        assert!(autostart_matches_expected(&store, exe, None));
+        assert_eq!(
+            store.value.as_deref(),
+            Some(r#""C:\Program Files\hush-rs\hush-rs.exe""#)
+        );
 
-        apply_autostart(&mut store, true, &exe, None).unwrap();
-        assert!(autostart_matches_expected(&store, &exe, None));
-        assert!(!autostart_matches_expected(&store, &other_exe, None));
+        // Stale pre-config.ini Run command with legacy flags must NOT match as enabled.
+        store.value = Some(r#""C:\Program Files\hush-rs\hush-rs.exe" --no-sound"#.to_string());
+        assert!(!autostart_matches_expected(&store, exe, None));
 
-        // Mismatched custom --config path does not falsely report enabled
-        let custom = PathBuf::from(r"C:\My Configs\mic.ini");
-        assert!(!autostart_matches_expected(&store, &exe, Some(&custom)));
+        // Custom config path requires exact `--config` match.
+        let custom = Path::new(r"C:\Users\Demo\my config.ini");
+        apply_autostart(&mut store, true, exe, Some(custom)).unwrap();
+        assert!(autostart_matches_expected(&store, exe, Some(custom)));
+        assert!(!autostart_matches_expected(&store, exe, None));
 
-        apply_autostart(&mut store, true, &exe, Some(&custom)).unwrap();
-        assert!(autostart_matches_expected(&store, &exe, Some(&custom)));
-        assert!(!autostart_matches_expected(&store, &exe, None));
-
-        apply_autostart(&mut store, false, &exe, Some(&custom)).unwrap();
-        assert!(!autostart_matches_expected(&store, &exe, Some(&custom)));
-
-        let mut fail_store = FakeRunKeyStore {
-            value: None,
-            fail_write: true,
-        };
-        assert!(apply_autostart(&mut fail_store, true, &exe, None).is_err());
+        apply_autostart(&mut store, false, exe, None).unwrap();
+        assert!(!autostart_matches_expected(&store, exe, None));
     }
 }

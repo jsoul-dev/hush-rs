@@ -23,21 +23,29 @@
 
 ## Features
 
-- **Reliable global hotkey (`Shift+Z`)**: Uses native Win32 `RegisterHotKey` with `MOD_NOREPEAT` so holding the shortcut never flickers — and it works even when elevated (Administrator) apps or fullscreen games have focus.
+- **Flexible global hotkey (`Shift+Z` default) + live Hotkey Capture**:
+  - Change your hotkey anytime from the tray menu (**Change Hotkey…**) by pressing any key, modifier combo (`Shift+Z`, `Ctrl+Alt+M`), single bare key (`V`, `CapsLock`, `RAlt`, `F9`), or mouse side button (`Mouse4`, `Mouse5`, `Mouse3`) — saved automatically to `config.ini`.
+  - Uses native Win32 `RegisterHotKey` (`MOD_NOREPEAT`) for standard keyboard combos in Toggle mode (zero hooks in the default setup), and automatically switches to an ultra-lightweight pass-through low-level hook (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) when Push-to-Talk, bare single keys, or mouse buttons are used.
+- **Toggle & Push-to-Talk modes**:
+  - **Toggle** is enabled by default; switch to **Push-to-Talk** anytime from **Mode ▸ Push-to-Talk** using the exact same hotkey.
+  - Push-to-Talk automatically mutes when enabled, unmutes while holding the hotkey (even while holding `Shift`/`Ctrl` to sprint or crouch in games), and includes a smooth 150 ms release tail so the ends of words are never clipped.
 - **Bulletproof Core Audio (WASAPI) control**:
   - **Mute All Microphones is enabled by default**, keeping every active capture device muted/unmuted in sync (switchable to default capture devices only via the tray menu or `--default-mic`).
   - Subscribes to `IMMNotificationClient` and `IAudioEndpointVolumeCallback` (filtering self-echoes via `APP_EVENT_CONTEXT`) to stay in sync across USB/Bluetooth hot-swaps, default device changes, and external mutes from Windows Settings or voice apps.
   - Automatically re-enumerates and retries once if a cached audio endpoint invalidates.
-- **Native system tray & soft audio chime**:
-  - Programmatic 32×32 anti-aliased tray icons (green = **ON**, red slashed = **MUTED**, gray slashed = **No device**) — no external `.ico` or `.wav` files needed.
-  - Subtle non-blocking rising/falling sine chime via in-memory `PlaySoundW` that cleanly preempts on rapid toggles (toggleable in the tray menu).
+- **Native system tray, custom sound cues & volume control**:
+  - Programmatic 32×32 transparent anti-aliased tray icons (green = **ON**, red slashed = **MUTED**, gray slashed = **No device**) — no external `.ico` or `.wav` files required.
+  - Built-in subtle rising/falling sine chimes via in-memory `PlaySoundW`, plus optional **custom `.wav` files** for Mute and Unmute cues (**Sound ▸ Set Mute Sound… / Set Unmute Sound…**) and **volume control** (`25%`, `50%`, `75%`, `100%`, or any `0–100` in `config.ini`). Missing/invalid custom files automatically fall back to the built-in chimes.
   - Auto-recovers the tray icon if Windows Explorer restarts (`TaskbarCreated`).
+- **Optional On-Screen Status Overlay (OSD)**:
+  - **OFF by default** — enable **Show On-Screen Status** in the tray menu to display a compact, click-through, non-focus-stealing translucent pill inset from the top-left of your primary monitor (`Mic ON` / `Mic MUTED`).
+  - Anti-cheat-safe native Win32 topmost layered window (zero DLL injection) that renders over desktop apps, borderless-windowed games, and modern DX12/Windows 11 fullscreen games.
 - **Persistent `config.ini` & UAC-free autostart**:
-  - Saves `Mute All Microphones` and `Sound Feedback` automatically to `%APPDATA%\hush-rs\config.ini`, and supports custom hotkeys by editing `config.ini`.
+  - Saves tray changes atomically to `%APPDATA%\hush-rs\config.ini` without clobbering unrelated fields or leaking per-run CLI overrides.
   - **Start with Windows** uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` — no Administrator rights and no UAC prompt on startup.
   - **Pause Hotkey** stays transient so your hotkey is always active again after a restart.
 - **Hardened single-instance lock**: Enforces strictly one tray instance per Windows user session using a per-user, per-session, Medium-IL Windows Private Namespace (`TokenUser` SID + session ID + `WinMediumLabelSid`).
-- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~200 KB standalone `.exe` with 0% idle CPU.
+- **Tiny footprint**: Only depends on Microsoft's official `windows` crate; builds to a single ~250 KB standalone `.exe` with 0% idle CPU.
 
 ---
 
@@ -76,10 +84,10 @@ Run `hush-rs.exe` with no arguments to start it silently in the system tray.
 | **Green mic icon** | Microphone(s) **ON** (live) |
 | **Red slashed mic icon** | Microphone(s) **MUTED** |
 | **Gray slashed mic icon** | No active capture device found |
-| **`Shift+Z`** or **Left-click** | Toggle microphone mute immediately |
-| **Right-click** | Open menu: status header, `Toggle Mic`, `Pause Hotkey`, `Sound Feedback`, `Mute All Microphones`, `Start with Windows`, `Quit` |
+| **`Shift+Z`** (or custom hotkey) / **Left-click** | Toggle mic (or hold to talk in Push-to-Talk mode) |
+| **Right-click** | Open menu: status header, `Toggle Mic`, `Change Hotkey…`, `Pause Hotkey`, `Mode ▸` (`Toggle` / `Push-to-Talk`), `Sound ▸` (toggle, `Volume ▸`, custom Mute/Unmute `.wav`, reset), `Show On-Screen Status`, `Mute All Microphones`, `Start with Windows`, `Quit` |
 
-> **Tip about `Shift+Z`:** Because `Shift+Z` is registered globally so toggling your mic doesn't type `Z` into chats or games, use **Pause Hotkey** from the tray menu, press **Caps Lock + `z`**, or customize `hotkey` in `config.ini` whenever you need uppercase `Z`.
+> **Tip about `Shift+Z`:** Because `Shift+Z` is registered globally so toggling your mic doesn't type `Z` into chats or games, use **Pause Hotkey**, press **Caps Lock + `z`**, or click **Change Hotkey…** in the tray menu to bind any key or mouse side button you prefer.
 
 ---
 
@@ -93,14 +101,19 @@ On first tray launch, `hush-rs` automatically creates `%APPDATA%\hush-rs\config.
 # Restart hush-rs after editing this file manually.
 
 hotkey = shift+z
+mode = toggle
 sound_enabled = true
+sound_volume = 100
+mute_sound =
+unmute_sound =
 mute_all_mics = true
+osd_enabled = false
 ```
 
-- Toggling **Sound Feedback** or **Mute All Microphones** in the tray menu atomically patches only that setting in `config.ini` (preserving manual edits and custom hotkeys).
-- To change the global hotkey permanently, edit `hotkey = ...` (for example `ctrl+shift+z`, `alt+m`, `f9`, `pause`, or `ctrl+;`) and restart `hush-rs.exe`.
+- Every tray menu change atomically patches only that setting in `config.ini` (preserving manual edits).
+- You can bind modifier combos (`shift+z`, `ctrl+shift+m`, `ctrl+;`), single keys (`v`, `capslock`, `ralt`, `f9`, `pause`), or mouse buttons (`mouse4`, `mouse5`, `mouse3`) via **Change Hotkey…** or `config.ini`.
 - Explicit CLI flags override `config.ini` **for that single run only** and never overwrite your saved config.
-- `hush-rs` reflects Windows' real live microphone state at startup rather than forcing an old mute state over external changes.
+- In default **Toggle** mode, `hush-rs` reflects Windows' real live microphone state at startup rather than forcing an old mute state over external changes. In **Push-to-Talk** mode, `hush-rs` starts muted until you hold the hotkey.
 
 ---
 
@@ -110,8 +123,13 @@ One-shot CLI flags work even while the tray app is already running, and inherit 
 
 | Flag | Description |
 | :--- | :--- |
-| `--hotkey <KEYS>` | Override global hotkey for this run (default: `shift+z`) |
-| `--sound` / `--no-sound` | Enable or disable mute/unmute audio chime for this run |
+| `--hotkey <KEYS>` | Override global hotkey for this run (default: `shift+z`, e.g. `v`, `ralt`, `mouse4`, `ctrl+shift+m`) |
+| `--ptt` / `--toggle-mode` | Use Push-to-Talk or Toggle mode (default) for this run |
+| `--sound` / `--no-sound` | Enable or disable mute/unmute audio cue for this run |
+| `--volume <0-100>` | Override sound cue volume for this run (default: `100`) |
+| `--mute-sound <PATH>` | Override mute `.wav` sound cue for this run |
+| `--unmute-sound <PATH>` | Override unmute `.wav` sound cue for this run |
+| `--osd` / `--no-osd` | Enable or disable the top-left on-screen status overlay for this run (default: OFF) |
 | `--all-mics` / `--default-mic` | Control all active microphones (default) or only default capture device(s) for this run |
 | `--config <PATH>` | Use a custom local `config.ini` file path |
 | `--status` | Print current microphone mute status (`Mic: ON` / `Mic: MUTED`) and exit |
@@ -129,22 +147,24 @@ hush-rs.exe --status
 # Toggle mute once from a script or stream deck
 hush-rs.exe --toggle
 
-# Launch tray with a custom shortcut for this session
-hush-rs.exe --hotkey ctrl+shift+m --no-sound
+# Launch tray in Push-to-Talk mode on Mouse4 with OSD enabled for this session
+hush-rs.exe --ptt --hotkey mouse4 --osd
 ```
 
 ---
 
 ## Architecture & Security
 
-`hush-rs` is split into 6 focused modules under `src/`:
+`hush-rs` is split into 8 focused modules under `src/`:
 
 - [`src/main.rs`](src/main.rs) — CLI entry point, COM STA guard, and per-user/per-session Medium-IL `InstanceLock`.
 - [`src/audio.rs`](src/audio.rs) — `MicController` over an internal `CaptureBackend` seam (WASAPI production adapter + in-memory test adapter).
 - [`src/tray.rs`](src/tray.rs) — Pure in-process `TrayController` state machine separated from a thin Win32 Tray Shell adapter (eliminating `RefCell` STA re-entrancy structurally).
-- [`src/config.rs`](src/config.rs) — CLI parser, atomic `config.ini` patching, `CommandLineToArgvW` quoting, and `HKCU\...\Run` autostart persistence.
-- [`src/hotkey.rs`](src/hotkey.rs) — Unified key table, modifier safety validation, and `RegisteredHotkey` RAII guard.
-- [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Programmatic 32×32 ARGB GDI icons and heap-pinned `PlaySoundW` audio chimes.
+- [`src/config.rs`](src/config.rs) — CLI parser, atomic `config.ini` patching, local path validation, `CommandLineToArgvW` quoting, and `HKCU\...\Run` autostart persistence.
+- [`src/hotkey.rs`](src/hotkey.rs) — Unified key table, Toggle/Push-to-Talk `HotkeyBinding` RAII guard (`RegisterHotKey` + pass-through `WH_KEYBOARD_LL`/`WH_MOUSE_LL`).
+- [`src/hotkey_dialog.rs`](src/hotkey_dialog.rs) — Native Win32 live key-capture dialog and `.wav` file picker (`OFN_NOCHANGEDIR`).
+- [`src/osd.rs`](src/osd.rs) — Anti-cheat-safe click-through topmost layered OSD pill (`UpdateLayeredWindow`, DPI-aware, smooth fade-out).
+- [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Shared supersampled ARGB vector mic rendering and heap-pinned `PlaySoundW` audio cues with custom PCM `.wav` loading and volume scaling.
 
 See [THREAT-MODEL.md](THREAT-MODEL.md) for trust boundaries and enforced invariants, and [SECURITY.md](SECURITY.md) for reporting security issues.
 

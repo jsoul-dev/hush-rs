@@ -115,6 +115,23 @@ fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
 /// Renders premultiplied 32x32 ARGB pixels on a transparent background (no badge circle).
 fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
     let mut pixels = [0u32; ICON_SIZE * ICON_SIZE];
+    render_mic_glyph_scaled(state, &mut pixels, ICON_SIZE, 0, 0, ICON_SIZE);
+    pixels
+}
+
+/// Composites the vector microphone glyph at an arbitrary square size (`size x size`) onto a
+/// premultiplied ARGB buffer using 4x4 supersampling. Shared by both the tray icon and OSD pill.
+pub(crate) fn render_mic_glyph_scaled(
+    state: MicState,
+    buf: &mut [u32],
+    stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    size: usize,
+) {
+    if size == 0 {
+        return;
+    }
 
     let (fg_r, fg_g, fg_b, slash) = match state {
         MicState::Live => (34.0f32, 211.0, 118.0, None), // Emerald green
@@ -122,10 +139,10 @@ fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
         MicState::NoDevice => (125.0f32, 139.0, 158.0, Some((162.0f32, 176.0, 194.0))), // Slate gray + slash
     };
 
-    // Supersample 4x4 per pixel, averaging premultiplied subpixels directly so
-    // anti-aliased edges against transparency never pick up a dark fringe.
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
+    let scale = 32.0 / size as f32;
+
+    for y in 0..size {
+        for x in 0..size {
             let mut sum_r = 0.0f32;
             let mut sum_g = 0.0f32;
             let mut sum_b = 0.0f32;
@@ -133,8 +150,8 @@ fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
 
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) * 0.25;
-                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    let px = (x as f32 + (sx as f32 + 0.5) * 0.25) * scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) * 0.25) * scale;
 
                     if let Some((sr, sg, sb)) = slash {
                         let d_slash = dist_to_segment(px, py, 3.8, 3.8, 28.2, 28.2);
@@ -146,7 +163,6 @@ fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
                             continue;
                         }
                         if d_slash <= 3.8 {
-                            // Clean transparent gap separating the slash from the mic behind it.
                             continue;
                         }
                     }
@@ -160,16 +176,31 @@ fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
                 }
             }
 
-            let alpha = ((sum_a / 16.0).clamp(0.0, 1.0) * 255.0).round() as u32;
-            let pr = ((sum_r / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
-            let pg = ((sum_g / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
-            let pb = ((sum_b / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
+            let src_a = (sum_a / 16.0).clamp(0.0, 1.0);
+            if src_a <= 0.0 {
+                continue;
+            }
+            let src_pr = (sum_r / 16.0).clamp(0.0, 255.0);
+            let src_pg = (sum_g / 16.0).clamp(0.0, 255.0);
+            let src_pb = (sum_b / 16.0).clamp(0.0, 255.0);
 
-            pixels[y * ICON_SIZE + x] = (alpha << 24) | (pr << 16) | (pg << 8) | pb;
+            let idx = (dst_y + y) * stride + (dst_x + x);
+            let dst = buf[idx];
+            let dst_a = ((dst >> 24) & 0xFF) as f32 / 255.0;
+            let dst_pr = ((dst >> 16) & 0xFF) as f32;
+            let dst_pg = ((dst >> 8) & 0xFF) as f32;
+            let dst_pb = (dst & 0xFF) as f32;
+
+            let inv = 1.0 - src_a;
+            let out_a = (src_a + dst_a * inv).clamp(0.0, 1.0);
+            let alpha = (out_a * 255.0).round() as u32;
+            let pr = ((src_pr + dst_pr * inv).round() as u32).min(alpha);
+            let pg = ((src_pg + dst_pg * inv).round() as u32).min(alpha);
+            let pb = ((src_pb + dst_pb * inv).round() as u32).min(alpha);
+
+            buf[idx] = (alpha << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
-
-    pixels
 }
 
 fn inside_mic_glyph(x: f32, y: f32) -> bool {

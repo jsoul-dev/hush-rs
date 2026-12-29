@@ -3,7 +3,9 @@
 mod audio;
 mod config;
 mod hotkey;
+mod hotkey_dialog;
 mod icon;
+mod osd;
 mod sound;
 mod tray;
 
@@ -269,16 +271,23 @@ fn print_help() {
          Settings are saved in %APPDATA%\\hush-rs\\config.ini (Mute All Microphones is ON by default).\n\
          \n\
          OPTIONS:\n\
-           --hotkey <KEYS>   Override global hotkey for this run (default: shift+z)\n\
-           --sound           Enable mute/unmute audio chime for this run\n\
-           --no-sound        Disable mute/unmute audio chime for this run\n\
-           --all-mics        Control all active microphones for this run (default)\n\
-           --default-mic     Control only default capture device(s) for this run\n\
-           --config <PATH>   Use a custom local config.ini file path\n\
-           --status          Print current microphone mute status and exit\n\
-           --toggle          Toggle microphone mute once and exit\n\
-           --mute            Mute microphone and exit\n\
-           --unmute          Unmute microphone and exit\n\
-           -h, --help        Show this help message"
+           --hotkey <KEYS>       Override global hotkey for this run (e.g. shift+z, v, ralt, mouse4)\n\
+           --ptt                 Use Push-to-Talk mode for this run\n\
+           --toggle-mode         Use Toggle mode for this run (default)\n\
+           --sound               Enable mute/unmute audio cue for this run\n\
+           --no-sound            Disable mute/unmute audio cue for this run\n\
+           --volume <0-100>      Override sound cue volume for this run (default: 100)\n\
+           --mute-sound <PATH>   Override mute .wav cue for this run\n\
+           --unmute-sound <PATH> Override unmute .wav cue for this run\n\
+           --osd                 Show top-left on-screen status overlay for this run\n\
+           --no-osd              Hide on-screen status overlay for this run (default)\n\
+           --all-mics            Control all active microphones for this run (default)\n\
+           --default-mic         Control only default capture device(s) for this run\n\
+           --config <PATH>       Use a custom local config.ini file path\n\
+           --status              Print current microphone mute status and exit\n\
+           --toggle              Toggle microphone mute once and exit\n\
+           --mute                Mute microphone and exit\n\
+           --unmute              Unmute microphone and exit\n\
+           -h, --help            Show this help message"
     );
 }

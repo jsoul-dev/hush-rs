@@ -42,21 +42,21 @@
 - reached by: P2, P3
 - input: CLI `argv`, `%APPDATA%\hush-rs\config.ini` (or validated local `--config <PATH>`), `std::env::current_exe()`, existing `HKCU\...\Run` `HushRs` string value.
 - invariants:
-  - I3 CLI parser rejects unknown arguments, conflicting flags (`--sound`/`--no-sound`, `--all-mics`/`--default-mic`, multiple modes), tray-only flags in oneshot modes, malformed `+` hotkey strings, modifier-less ordinary typing keys, and unsafe `--config` paths (control chars, UNC, device namespace, directory paths), resolving relative paths to absolute paths. Enforced: `src/config.rs` `parse_args_with_loader`, `validate_custom_config_path`, `src/hotkey.rs` `Hotkey::parse`.
+  - I3 CLI parser rejects unknown arguments, conflicting flags (`--sound`/`--no-sound`, `--ptt`/`--toggle-mode`, `--osd`/`--no-osd`, `--all-mics`/`--default-mic`, multiple modes), tray-only flags in oneshot modes, malformed `+` hotkey strings, bare `Esc`/primary mouse buttons, out-of-range `--volume`, and unsafe local file paths (`--config`, `--mute-sound`, `--unmute-sound`, `config.ini` sound paths: control chars, UNC, device namespace, directory paths), resolving relative paths to absolute paths. Enforced: `src/config.rs` `parse_args_with_loader`, `validate_local_file_path`, `src/hotkey.rs` `Hotkey::parse`, `Hotkey::from_parts`.
   - I4 `config.ini` reads verify regular-file metadata and cap reads at 64 KiB, strip UTF-8 BOM, fall back to defaults on invalid entries, create initial defaults atomically via `create_new`, and patch only toggled tray fields via a unique `create_new` sibling temp file + atomic `fs::rename` (never leaking per-run CLI overrides or falling back to non-atomic writes). Enforced: `src/config.rs` `load_config`, `ensure_config_exists`, `apply_config_patch`, `save_config`.
   - I5 Autostart quotes `current_exe()` (and optional validated absolute `--config` path) using `CommandLineToArgvW` escaping rules, checks exact (case-insensitive) command match on read so stale flags are rejected, and propagates errors to the UI. Enforced: `src/config.rs` `AppConfig::format_run_command`, `quote_windows_arg`, `autostart_matches_expected`, `WindowsRunKeyStore`.
 - sinks: `std::fs::OpenOptions`, `std::fs::rename`, `RegCreateKeyExW`, `RegSetValueExW`, `RegDeleteValueW`.
 
-### S3 System Tray, Hotkey & Window Message Loop
-- paths: `src/tray.rs`, `src/icon.rs`, `src/sound.rs`
+### S3 System Tray, Hotkey, OSD & Window Message Loop
+- paths: `src/tray.rs`, `src/hotkey.rs`, `src/hotkey_dialog.rs`, `src/osd.rs`, `src/icon.rs`, `src/sound.rs`
 - reached by: P1, P3
-- input: Win32 window messages (`WM_HOTKEY`, `WM_TRAY_ICON`, `WM_APP+*`, `TaskbarCreated`), audio device friendly names in tooltips/menus.
+- input: Win32 window messages (`WM_HOTKEY`, `WM_TRAY_ICON`, `WM_APP+*`, `TaskbarCreated`), low-level keyboard/mouse hooks (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`, only installed for Push-to-Talk, bare single keys, mouse buttons, or while the hotkey capture dialog is open), user-selected `.wav` files, audio device friendly names in tooltips/menus.
 - invariants:
-  - I6 `wnd_proc` never holds a `RefCell` borrow across `TrackPopupMenu`, `MessageBoxW`, `DestroyWindow`, or re-entrant Win32 calls; all borrows use `try_borrow_mut()` and modal menu re-entry is blocked by `MENU_OPEN`. Enforced: `src/tray.rs` `run_effects`, `show_context_menu`, `with_controller`, `with_resources`.
-  - I7 Hotkey unregistration, tray icon deletion (`NIM_DELETE`), and COM callback unregistration run inside `WM_DESTROY` while `HWND` is still valid, and `GetMessageW` stops on error (`> 0`). Enforced: `src/tray.rs` `wnd_proc`, `teardown_resources`, `run`.
-  - I8 Audio chimes play from heap-pinned, 2-byte-aligned `Box<[u16]>` WAV buffers via `PlaySoundW(SND_MEMORY | SND_ASYNC)` and stop synchronously in `Drop` before memory is freed. Enforced: `src/sound.rs` `SoundPlayer::play`, `SoundPlayer::drop`.
-  - I9 Programmatic GDI icons verify non-null DIB pointers and valid mask handles, pass a zeroed 1bpp mask, and own `HICON` handles via RAII. Enforced: `src/icon.rs` `create_mic_icon`, `OwnedIcon`.
-- sinks: `RegisterHotKey`, `Shell_NotifyIconW`, `TrackPopupMenu`, `CreateDIBSection`, `PlaySoundW`.
+  - I6 `wnd_proc` never holds a `RefCell` borrow across `TrackPopupMenu`, `MessageBoxW`, `show_hotkey_dialog`, `GetOpenFileNameW`, `DestroyWindow`, or re-entrant Win32 calls; all borrows use `try_borrow_mut()` and modal menu/dialog re-entry is blocked by `MENU_OPEN` / `DIALOG_OPEN`. Low-level hook callbacks do O(1) checks and immediately `PostMessageW` + `CallNextHookEx` (never logging/recording keystrokes or doing slow work inside the hook). Enforced: `src/tray.rs` `run_effects`, `show_context_menu`, `src/hotkey.rs` `keyboard_ll_proc`, `mouse_ll_proc`, `src/hotkey_dialog.rs` `show_hotkey_dialog`, `pick_wav_file`.
+  - I7 Hotkey/hook unregistration, OSD destruction, PTT re-mute on exit, tray icon deletion (`NIM_DELETE`), and COM callback unregistration run inside `WM_DESTROY` while `HWND` is still valid, and `GetMessageW` stops on error (`> 0`). Enforced: `src/tray.rs` `wnd_proc`, `teardown_resources`, `run`.
+  - I8 Audio cues (built-in and custom `.wav` capped at 2 MiB regular local files) play from heap-pinned, 2-byte-aligned `Box<[u16]>` WAV buffers via `PlaySoundW(SND_MEMORY | SND_ASYNC)` and stop synchronously in `SoundPlayer::reload` and `Drop` before memory is replaced or freed. Enforced: `src/sound.rs` `SoundPlayer::play`, `SoundPlayer::reload`, `SoundPlayer::drop`, `read_bounded_wav_file`.
+  - I9 Programmatic GDI icons and OSD layered bitmaps verify non-null DIB pointers and valid handles, pass a zeroed 1bpp mask, maintain premultiplied alpha invariants, use `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` (no DLL injection), and own Win32 handles via RAII. Enforced: `src/icon.rs` `create_mic_icon`, `OwnedIcon`, `src/osd.rs` `OsdOverlay`.
+- sinks: `RegisterHotKey`, `SetWindowsHookExW`, `Shell_NotifyIconW`, `TrackPopupMenu`, `GetOpenFileNameW`, `CreateDIBSection`, `UpdateLayeredWindow`, `PlaySoundW`.
 
 ### S4 Core Audio (WASAPI / COM) Endpoint Control
 - paths: `src/audio.rs`
