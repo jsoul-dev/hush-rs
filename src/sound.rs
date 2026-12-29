@@ -2,8 +2,13 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
+use windows::core::{PCWSTR, PWSTR, w};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
@@ -78,7 +83,7 @@ impl SoundPlayer {
 
     fn stop_playback() {
         unsafe {
-            let _ = PlaySoundW(PCWSTR::null(), None, SND_NODEFAULT);
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
         }
     }
 
@@ -109,18 +114,151 @@ impl Drop for SoundPlayer {
     }
 }
 
+/// Opens a native Windows file picker filtered to `.wav` files without changing the process CWD.
+pub fn pick_wav_file(owner: HWND, title: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> = "WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        lpstrDefExt: w!("wav"),
+        ..Default::default()
+    };
+
+    if !unsafe { GetOpenFileNameW(&raw mut ofn).as_bool() } {
+        return None;
+    }
+
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+}
+
 /// Validates a user-selected `.wav` file from disk before saving its path in `config.ini`.
 pub fn validate_custom_wav(path: &Path) -> Result<(), String> {
     let bytes = read_bounded_wav_file(path)?;
-    validate_wav_bytes(&bytes)
+    parse_wav(&bytes).map(|_| ())
+}
+
+struct ParsedWav {
+    riff_end: usize,
+    fmt_code: Option<u16>,
+    bits_per_sample: u16,
+    data_range: (usize, usize),
+}
+
+/// Strictly validates the RIFF container bounds and every nested chunk so `PlaySoundW(SND_MEMORY)`
+/// can never read past the end of the heap-allocated `Box<[u16]>` buffer.
+fn parse_wav(bytes: &[u8]) -> Result<ParsedWav, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("file is not a valid RIFF WAVE (.wav) audio file".to_string());
+    }
+
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_end = 8usize
+        .checked_add(riff_size)
+        .ok_or_else(|| "WAV RIFF header size overflows".to_string())?;
+    if riff_size < 36 || riff_end > bytes.len() {
+        return Err("WAV RIFF header size does not match file length".to_string());
+    }
+
+    let mut fmt_code: Option<u16> = None;
+    let mut bits_per_sample: u16 = 0;
+    let mut has_fmt = false;
+    let mut data_range: Option<(usize, usize)> = None;
+
+    let mut offset = 12usize;
+    while offset < riff_end {
+        if offset + 8 > riff_end {
+            return Err("WAV contains a truncated chunk header".to_string());
+        }
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start = offset + 8;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "WAV chunk size overflows".to_string())?;
+        if end > riff_end {
+            return Err("WAV chunk extends past RIFF container end".to_string());
+        }
+
+        if id == b"fmt " {
+            if size < 16 {
+                return Err("WAV fmt chunk is too small".to_string());
+            }
+            let tag = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            let channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]);
+            let sample_rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
+            let block_align = u16::from_le_bytes([bytes[start + 12], bytes[start + 13]]);
+            bits_per_sample = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+            if channels == 0 || sample_rate == 0 || block_align == 0 {
+                return Err("WAV fmt chunk has invalid audio parameters".to_string());
+            }
+            fmt_code = if tag == WAVE_FORMAT_EXTENSIBLE {
+                if size < 40 {
+                    return Err("WAV extensible fmt chunk is truncated".to_string());
+                }
+                let subfmt = &bytes[start + 24..start + 40];
+                if subfmt == KSDATAFORMAT_SUBTYPE_PCM {
+                    Some(WAVE_FORMAT_PCM)
+                } else if subfmt == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    Some(WAVE_FORMAT_IEEE_FLOAT)
+                } else {
+                    None
+                }
+            } else {
+                Some(tag)
+            };
+            has_fmt = true;
+        } else if id == b"data" && size > 0 {
+            data_range = Some((start, end));
+        }
+
+        let padded_end = end
+            .checked_add(size & 1)
+            .ok_or_else(|| "WAV chunk padding overflows".to_string())?;
+        if padded_end > riff_end {
+            return Err("WAV chunk padding extends past RIFF container end".to_string());
+        }
+        offset = padded_end;
+    }
+
+    let Some(data_range) = data_range else {
+        return Err("WAV file is missing audio sample data".to_string());
+    };
+    if !has_fmt {
+        return Err("WAV file is missing fmt chunk".to_string());
+    }
+
+    Ok(ParsedWav {
+        riff_end,
+        fmt_code,
+        bits_per_sample,
+        data_range,
+    })
 }
 
 fn load_or_default_cue(cue: Cue, custom_path: Option<&Path>, volume: u8) -> Box<[u16]> {
     if let Some(path) = custom_path
         && let Ok(bytes) = read_bounded_wav_file(path)
-        && validate_wav_bytes(&bytes).is_ok()
+        && let Ok(parsed) = parse_wav(&bytes)
     {
-        let scaled = scale_wav_bytes(&bytes, volume);
+        let scaled = scale_wav_bytes(&bytes[..parsed.riff_end], &parsed, volume);
         return bytes_to_words(&scaled);
     }
     build_builtin_cue(cue, volume)
@@ -165,90 +303,20 @@ fn read_bounded_wav_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn validate_wav_bytes(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("file is not a valid RIFF WAVE (.wav) audio file".to_string());
-    }
-    let mut has_fmt = false;
-    let mut has_data = false;
-    let mut offset = 12usize;
-    while offset + 8 <= bytes.len() {
-        let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        let payload_start = offset + 8;
-        let Some(payload_end) = payload_start.checked_add(size) else {
-            break;
-        };
-        if payload_end > bytes.len() {
-            break;
-        }
-        if id == b"fmt " && size >= 16 {
-            has_fmt = true;
-        } else if id == b"data" && size > 0 {
-            has_data = true;
-        }
-        offset = payload_end.saturating_add(size & 1);
-    }
-    if has_fmt && has_data {
-        Ok(())
-    } else {
-        Err("WAV file is missing valid audio format or sample data".to_string())
-    }
-}
-
 /// Scales standard uncompressed PCM / IEEE-float WAV payloads in memory by `volume` (0..=100).
 /// Non-PCM WAVs or `volume >= 100` pass through untouched.
-fn scale_wav_bytes(bytes: &[u8], volume: u8) -> Vec<u8> {
-    if volume >= 100 {
-        return bytes.to_vec();
-    }
-    let factor = f32::from(volume) / 100.0;
+fn scale_wav_bytes(bytes: &[u8], parsed: &ParsedWav, volume: u8) -> Vec<u8> {
     let mut out = bytes.to_vec();
-
-    let mut fmt_code: Option<u16> = None;
-    let mut bits_per_sample: u16 = 0;
-    let mut data_range: Option<(usize, usize)> = None;
-
-    let mut offset = 12usize;
-    while offset + 8 <= out.len() {
-        let id = &out[offset..offset + 4];
-        let size = u32::from_le_bytes(out[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        let start = offset + 8;
-        let Some(end) = start.checked_add(size) else {
-            break;
-        };
-        if end > out.len() {
-            break;
-        }
-        if id == b"fmt " && size >= 16 {
-            let tag = u16::from_le_bytes([out[start], out[start + 1]]);
-            bits_per_sample = u16::from_le_bytes([out[start + 14], out[start + 15]]);
-            fmt_code = if tag == WAVE_FORMAT_EXTENSIBLE && size >= 40 {
-                let subfmt = &out[start + 24..start + 40];
-                if subfmt == KSDATAFORMAT_SUBTYPE_PCM {
-                    Some(WAVE_FORMAT_PCM)
-                } else if subfmt == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                    Some(WAVE_FORMAT_IEEE_FLOAT)
-                } else {
-                    None
-                }
-            } else {
-                Some(tag)
-            };
-        } else if id == b"data" {
-            data_range = Some((start, end));
-        }
-        offset = end.saturating_add(size & 1);
+    if volume >= 100 {
+        return out;
     }
 
-    let Some((start, end)) = data_range else {
-        return out;
-    };
+    let factor = f32::from(volume) / 100.0;
+    let (start, end) = parsed.data_range;
     let data = &mut out[start..end];
 
-    match (fmt_code, bits_per_sample) {
+    match (parsed.fmt_code, parsed.bits_per_sample) {
         (Some(WAVE_FORMAT_PCM), 8) => {
-            // 8-bit WAV PCM is unsigned centered at 128.
             for b in data.iter_mut() {
                 let centered = f32::from(*b) - 128.0;
                 let scaled = (centered * factor + 128.0).round().clamp(0.0, 255.0) as u8;
@@ -317,13 +385,13 @@ fn build_wav(notes: &[(f32, u32)], volume: f32) -> Vec<u8> {
     wav.extend_from_slice(&riff_size.to_le_bytes());
     wav.extend_from_slice(b"WAVE");
     wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    wav.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
 
@@ -353,7 +421,6 @@ fn synthesize_chime(notes: &[(f32, u32)], volume: f32) -> Vec<i16> {
             } else {
                 1.0
             };
-            // Smooth Hermite envelope prevents clicks/pops at note edges.
             let smooth_env = env * env * (3.0 - 2.0 * env);
             let sample = (TAU * freq * t).sin() * volume * smooth_env;
             pcm.push((sample * f32::from(i16::MAX)) as i16);
@@ -370,19 +437,17 @@ mod tests {
     #[test]
     fn generates_valid_riff_wave_headers() {
         let wav = build_wav(&[(620.0, 42), (880.0, 58)], DEFAULT_CHIME_GAIN);
-        assert!(validate_wav_bytes(&wav).is_ok());
-
-        let riff_size = u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize;
-        let data_size = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
-        assert_eq!(riff_size + 8, wav.len());
-        assert_eq!(data_size + 44, wav.len());
-        assert!(data_size > 0);
+        let parsed = parse_wav(&wav).unwrap();
+        assert_eq!(parsed.riff_end, wav.len());
+        assert_eq!(parsed.data_range.0, 44);
+        assert_eq!(parsed.data_range.1, wav.len());
     }
 
     #[test]
     fn scales_16bit_pcm_wav_samples_by_volume() {
         let full = build_wav(&[(620.0, 20)], 0.5);
-        let half = scale_wav_bytes(&full, 50);
+        let parsed = parse_wav(&full).unwrap();
+        let half = scale_wav_bytes(&full, &parsed, 50);
         assert_eq!(full.len(), half.len());
 
         let mut checked_nonzero = false;
@@ -402,13 +467,26 @@ mod tests {
         }
         assert!(checked_nonzero);
 
-        let silent = scale_wav_bytes(&full, 0);
+        let silent = scale_wav_bytes(&full, &parsed, 0);
         assert!(silent[44..].iter().all(|&b| b == 0));
     }
 
     #[test]
-    fn rejects_invalid_wav_and_falls_back_to_builtin_chime() {
-        assert!(validate_wav_bytes(b"not a wav file").is_err());
+    fn rejects_malformed_or_oversized_riff_headers_and_falls_back() {
+        assert!(parse_wav(b"not a wav file").is_err());
+
+        // Inflated RIFF size (would cause PlaySoundW heap over-read if accepted!)
+        let mut inflated = build_wav(&[(620.0, 20)], 0.5);
+        inflated[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert!(parse_wav(&inflated).is_err());
+
+        // Trailing truncated/overflowing chunk inside RIFF container
+        let mut trailing_bad = build_wav(&[(620.0, 20)], 0.5);
+        trailing_bad.extend_from_slice(b"JUNK");
+        trailing_bad.extend_from_slice(&999_999u32.to_le_bytes());
+        let new_riff = (trailing_bad.len() - 8) as u32;
+        trailing_bad[4..8].copy_from_slice(&new_riff.to_le_bytes());
+        assert!(parse_wav(&trailing_bad).is_err());
 
         let missing = PathBuf::from("C:\\definitely_missing_hush_rs_cue_9999.wav");
         let fallback = load_or_default_cue(Cue::Muted, Some(&missing), 75);

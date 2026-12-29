@@ -2,7 +2,7 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW,
@@ -109,13 +109,11 @@ impl Hotkey {
         vk: b'Z' as u32,
     };
 
-    /// Constructs a validated hotkey from raw modifier flags and virtual key code (used by
-    /// the live key-capture dialog).
+    /// Constructs a validated hotkey from raw modifier flags and virtual key code.
     pub fn from_parts(mut modifiers: u32, vk: u32) -> Result<Self, String> {
         let valid_mods = MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
         modifiers &= valid_mods;
 
-        // Prevent locking out Escape (dialog cancel) or primary mouse buttons.
         if vk == 0x1B && modifiers == 0 {
             return Err("bare Escape cannot be bound as a hotkey (add a modifier)".to_string());
         }
@@ -241,14 +239,130 @@ impl Hotkey {
     }
 }
 
+/// Tracks physical modifier key hold state directly from `WH_KEYBOARD_LL` key-down/key-up
+/// events, avoiding `GetAsyncKeyState` lag and hook-ordering races. Shared by both the active
+/// global hotkey hook and the live hotkey capture dialog.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModifierTracker {
+    held_bits: u8,
+}
+
+impl ModifierTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { held_bits: 0 }
+    }
+
+    const LSHIFT: u8 = 1 << 0;
+    const RSHIFT: u8 = 1 << 1;
+    const LCTRL: u8 = 1 << 2;
+    const RCTRL: u8 = 1 << 3;
+    const LALT: u8 = 1 << 4;
+    const RALT: u8 = 1 << 5;
+    const LWIN: u8 = 1 << 6;
+    const RWIN: u8 = 1 << 7;
+
+    #[must_use]
+    pub const fn modifier_bit(vk: u32) -> u8 {
+        match vk {
+            0xA0 | 0x10 => Self::LSHIFT,
+            0xA1 => Self::RSHIFT,
+            0xA2 | 0x11 => Self::LCTRL,
+            0xA3 => Self::RCTRL,
+            0xA4 | 0x12 => Self::LALT,
+            0xA5 => Self::RALT,
+            0x5B => Self::LWIN,
+            0x5C => Self::RWIN,
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_modifier_vk(vk: u32) -> bool {
+        Self::modifier_bit(vk) != 0
+    }
+
+    /// Updates held modifier state for `vk` (`pressed == true` for key-down, `false` for key-up).
+    /// Returns `true` if `vk` was a modifier key.
+    pub fn update_modifier(&mut self, vk: u32, pressed: bool) -> bool {
+        let bit = Self::modifier_bit(vk);
+        if bit == 0 {
+            return false;
+        }
+        if pressed {
+            self.held_bits |= bit;
+        } else {
+            self.held_bits &= !bit;
+        }
+        true
+    }
+
+    /// Returns `true` if any modifier bit other than `vk`'s own bit is currently held.
+    #[must_use]
+    pub const fn has_other_modifiers(self, vk: u32) -> bool {
+        (self.held_bits & !Self::modifier_bit(vk)) != 0
+    }
+
+    /// Returns active Win32 `MOD_*` flags, excluding `ignore_vk`'s own modifier family when
+    /// `ignore_vk` is a standalone side-modifier key (e.g. `RAlt`).
+    #[must_use]
+    pub const fn active_modifiers(self, ignore_vk: u32) -> u32 {
+        let mut mods = 0u32;
+        if !matches!(ignore_vk, 0xA0 | 0xA1) && self.held_bits & (Self::LSHIFT | Self::RSHIFT) != 0
+        {
+            mods |= MOD_SHIFT.0;
+        }
+        if !matches!(ignore_vk, 0xA2 | 0xA3) && self.held_bits & (Self::LCTRL | Self::RCTRL) != 0 {
+            mods |= MOD_CONTROL.0;
+        }
+        if !matches!(ignore_vk, 0xA4 | 0xA5) && self.held_bits & (Self::LALT | Self::RALT) != 0 {
+            mods |= MOD_ALT.0;
+        }
+        if self.held_bits & (Self::LWIN | Self::RWIN) != 0 {
+            mods |= MOD_WIN.0;
+        }
+        mods
+    }
+}
+
+/// Decodes a `WH_MOUSE_LL` message into `(vk, pressed)` for `Mouse3`, `Mouse4`, and `Mouse5`.
+#[must_use]
+pub const fn decode_mouse_button(msg: u32, mouse_data: u32) -> Option<(u32, bool)> {
+    match msg {
+        WM_MBUTTONDOWN => Some((0x04, true)),
+        WM_MBUTTONUP => Some((0x04, false)),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let xbutton = (mouse_data >> 16) & 0xFFFF;
+            let vk = match xbutton {
+                1 => 0x05, // Mouse4 / XBUTTON1
+                2 => 0x06, // Mouse5 / XBUTTON2
+                _ => return None,
+            };
+            Some((vk, msg == WM_XBUTTONDOWN))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if the physical key or mouse button `vk` is currently held down according to
+/// Windows. Used by the Push-to-Talk watchdog to recover if UIPI/secure desktop dropped `WM_KEYUP`.
+#[must_use]
+pub fn is_vk_physically_down(vk: u32) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
+}
+
 /// Unified RAII binding for a global hotkey across both Toggle and Push-to-Talk modes.
 ///
-/// - Uses Win32 `RegisterHotKey` for standard keyboard combos in Toggle mode (zero hooks).
-/// - Uses a lightweight `WH_KEYBOARD_LL` or `WH_MOUSE_LL` pass-through hook for Push-to-Talk
-///   (to detect key-up reliably) or for bare single keys / mouse buttons in Toggle mode.
+/// Only one low-level hook binding may be active at a time on the tray UI thread.
 pub enum HotkeyBinding {
-    Registered { hwnd: HWND, id: i32 },
-    LowLevelHook { hook: HHOOK },
+    Registered {
+        hwnd: HWND,
+        id: i32,
+    },
+    LowLevelHook {
+        kb_hook: Option<HHOOK>,
+        mouse_hook: Option<HHOOK>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -259,6 +373,7 @@ struct HookTarget {
     hotkey: Hotkey,
     exact_modifiers: bool,
     is_down: bool,
+    mods: ModifierTracker,
 }
 
 thread_local! {
@@ -289,9 +404,11 @@ impl HotkeyBinding {
             });
         }
 
-        // Low-level hook path (used for PTT, bare keys in Toggle mode, and mouse buttons).
-        // Exact modifier matching is enforced in Toggle mode so e.g. Ctrl+V does not trigger
-        // a bare `V` toggle, whereas PTT allows extra modifiers (Shift/Ctrl for sprint/crouch).
+        debug_assert!(
+            ACTIVE_HOOK.get().is_none(),
+            "previous HotkeyBinding must be dropped before binding a new hook"
+        );
+
         let target = HookTarget {
             hwnd_raw: hwnd.0 as isize,
             msg_down,
@@ -299,23 +416,55 @@ impl HotkeyBinding {
             hotkey,
             exact_modifiers: mode == HotkeyMode::Toggle,
             is_down: false,
+            mods: ModifierTracker::default(),
         };
         ACTIVE_HOOK.set(Some(target));
 
-        let hook_res = unsafe {
-            if hotkey.is_mouse() {
-                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0)
+        unsafe {
+            // Always install the keyboard hook when modifiers are needed (including e.g.
+            // `Shift+Mouse4`) or for any keyboard hotkey so `ModifierTracker` stays live.
+            let need_kb = !hotkey.is_mouse() || hotkey.modifiers() != 0;
+            let kb_hook = if need_kb {
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        ACTIVE_HOOK.set(None);
+                        return Err(err);
+                    }
+                }
             } else {
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0)
-            }
-        };
+                None
+            };
 
-        match hook_res {
-            Ok(hook) => Ok(Self::LowLevelHook { hook }),
-            Err(err) => {
-                ACTIVE_HOOK.set(None);
-                Err(err)
-            }
+            let mouse_hook = if hotkey.is_mouse() {
+                match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        ACTIVE_HOOK.set(None);
+                        if let Some(kh) = kb_hook {
+                            let _ = UnhookWindowsHookEx(kh);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+            Ok(Self::LowLevelHook {
+                kb_hook,
+                mouse_hook,
+            })
+        }
+    }
+
+    /// Clears the cached `is_down` latch on the active low-level hook (used by the PTT watchdog
+    /// after recovering from a dropped `WM_KEYUP` across UIPI / UAC / Lock Screen).
+    pub fn reset_hook_down_state() {
+        if let Some(mut target) = ACTIVE_HOOK.get() {
+            target.is_down = false;
+            target.mods = ModifierTracker::default();
+            ACTIVE_HOOK.set(Some(target));
         }
     }
 }
@@ -326,10 +475,18 @@ impl Drop for HotkeyBinding {
             Self::Registered { hwnd, id } => unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), id);
             },
-            Self::LowLevelHook { hook } => {
+            Self::LowLevelHook {
+                kb_hook,
+                mouse_hook,
+            } => {
                 ACTIVE_HOOK.set(None);
                 unsafe {
-                    let _ = UnhookWindowsHookEx(hook);
+                    if let Some(h) = kb_hook {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    if let Some(h) = mouse_hook {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
                 }
             }
         }
@@ -347,49 +504,28 @@ pub const fn modifiers_match(required_mods: u32, current_mods: u32, exact: bool)
     }
 }
 
-fn current_async_modifiers(ignore_vk: u32) -> u32 {
-    let mut mods = 0u32;
-    unsafe {
-        if !matches!(ignore_vk, 0xA2 | 0xA3)
-            && (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_CONTROL.0;
-        }
-        if !matches!(ignore_vk, 0xA4 | 0xA5)
-            && (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_ALT.0;
-        }
-        if !matches!(ignore_vk, 0xA0 | 0xA1)
-            && (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_SHIFT.0;
-        }
-        if ((GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16)
-            | (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16))
-            & 0x8000
-            != 0
-        {
-            mods |= MOD_WIN.0;
-        }
-    }
-    mods
-}
-
-fn handle_hook_event(vk: u32, pressed: bool) {
+fn handle_hook_event(vk: u32, pressed: bool, is_keyboard: bool) {
     let Some(mut target) = ACTIVE_HOOK.get() else {
         return;
     };
+
+    if is_keyboard {
+        let _ = target.mods.update_modifier(vk, pressed);
+    }
+
     if vk != target.hotkey.vk() {
+        ACTIVE_HOOK.set(Some(target));
         return;
     }
 
     if pressed {
         if target.is_down {
+            ACTIVE_HOOK.set(Some(target));
             return; // Ignore key-repeat while held.
         }
-        let current = current_async_modifiers(vk);
+        let current = target.mods.active_modifiers(vk);
         if !modifiers_match(target.hotkey.modifiers(), current, target.exact_modifiers) {
+            ACTIVE_HOOK.set(Some(target));
             return;
         }
         target.is_down = true;
@@ -405,6 +541,8 @@ fn handle_hook_event(vk: u32, pressed: bool) {
         unsafe {
             let _ = PostMessageW(Some(hwnd), target.msg_up, WPARAM(0), LPARAM(0));
         }
+    } else {
+        ACTIVE_HOOK.set(Some(target));
     }
 }
 
@@ -413,9 +551,9 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            handle_hook_event(kb.vkCode, true);
+            handle_hook_event(kb.vkCode, true, true);
         } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            handle_hook_event(kb.vkCode, false);
+            handle_hook_event(kb.vkCode, false, true);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -424,22 +562,8 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        let msg = wparam.0 as u32;
-        match msg {
-            WM_MBUTTONDOWN => handle_hook_event(0x04, true),
-            WM_MBUTTONUP => handle_hook_event(0x04, false),
-            WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                let xbutton = (ms.mouseData >> 16) & 0xFFFF;
-                let vk = match xbutton {
-                    1 => Some(0x05), // Mouse4 / XBUTTON1
-                    2 => Some(0x06), // Mouse5 / XBUTTON2
-                    _ => None,
-                };
-                if let Some(vk) = vk {
-                    handle_hook_event(vk, msg == WM_XBUTTONDOWN);
-                }
-            }
-            _ => {}
+        if let Some((vk, pressed)) = decode_mouse_button(wparam.0 as u32, ms.mouseData) {
+            handle_hook_event(vk, pressed, false);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -591,7 +715,6 @@ mod tests {
 
     #[test]
     fn modifier_matching_distinguishes_toggle_exact_vs_ptt_subset() {
-        // Toggle mode (exact = true): Ctrl+V must NOT trigger bare V.
         assert!(modifiers_match(0, 0, true));
         assert!(!modifiers_match(0, MOD_CONTROL.0, true));
         assert!(modifiers_match(MOD_SHIFT.0, MOD_SHIFT.0, true));
@@ -601,7 +724,6 @@ mod tests {
             true
         ));
 
-        // PTT mode (exact = false): holding Shift/Ctrl while pressing bare V still activates PTT.
         assert!(modifiers_match(0, 0, false));
         assert!(modifiers_match(0, MOD_SHIFT.0 | MOD_CONTROL.0, false));
         assert!(modifiers_match(

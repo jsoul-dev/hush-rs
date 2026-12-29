@@ -6,17 +6,18 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_SEMIBOLD, GetMonitorInfoW,
-    GetTextExtentPoint32W, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_SEMIBOLD, GdiFlush, GetMonitorInfoW,
+    GetTextExtentPoint32W, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, KillTimer, RegisterClassW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ULW_ALPHA,
-    UpdateLayeredWindow, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
+    KillTimer, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -43,15 +44,14 @@ const BASE_PAD_RIGHT: f32 = 15.0;
 /// Click-through, non-focus-stealing topmost layered OSD pill placed near the top-left of the
 /// primary monitor (inset from the very corner so it stays readable over fullscreen games and
 /// desktop apps without any DLL injection).
+///
+/// Current fade opacity (`0..=255`) is stored directly as an integer in `GWLP_USERDATA`, avoiding
+/// any heap-allocated `Box` pointer or double-free/aliasing lifetime hazards.
 pub struct OsdOverlay {
     hwnd: HWND,
     width: i32,
     height: i32,
     last_state: Option<MicState>,
-}
-
-struct OsdWindowState {
-    opacity: u8,
 }
 
 impl OsdOverlay {
@@ -66,10 +66,8 @@ impl OsdOverlay {
                 lpszClassName: OSD_CLASS_NAME,
                 ..Default::default()
             };
-            // Ignore ERROR_CLASS_ALREADY_EXISTS if registered earlier in the same process.
             let _ = RegisterClassW(&raw const wc);
 
-            let state_ptr = Box::into_raw(Box::new(OsdWindowState { opacity: 255 }));
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
@@ -86,28 +84,23 @@ impl OsdOverlay {
                 None,
                 None,
                 Some(hinstance),
-                Some(state_ptr.cast()),
-            );
+                None,
+            )?;
 
-            match hwnd {
-                Ok(hwnd) => Ok(Self {
-                    hwnd,
-                    width: 120,
-                    height: BASE_HEIGHT,
-                    last_state: None,
-                }),
-                Err(err) => {
-                    drop(Box::from_raw(state_ptr));
-                    Err(err)
-                }
-            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 255);
+            Ok(Self {
+                hwnd,
+                width: 120,
+                height: BASE_HEIGHT,
+                last_state: None,
+            })
         }
     }
 
     /// Shows the pill near the top-left of the primary monitor.
     ///
     /// When `persistent` is `true` (Push-to-Talk held), the pill remains visible until
-    /// `show(..., false)` or `hide()` is called.
+    /// `show(..., false, ...)` or `hide()` is called.
     pub fn show(&mut self, state: MicState, persistent: bool, short_hold: bool) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD_ID);
@@ -130,15 +123,14 @@ impl OsdOverlay {
 
             if self.last_state != Some(state) || size_changed {
                 let pixels = render_osd_pill(state, width as usize, height as usize, scale);
-                update_layered_pixels(self.hwnd, pos_x, pos_y, width, height, &pixels, 255);
-                self.last_state = Some(state);
+                if update_layered_pixels(self.hwnd, pos_x, pos_y, width, height, &pixels, 255) {
+                    self.last_state = Some(state);
+                }
             } else {
                 update_layered_opacity(self.hwnd, Some((pos_x, pos_y)), 255);
             }
 
-            if let Some(win_state) = get_window_state(self.hwnd) {
-                win_state.opacity = 255;
-            }
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 255);
 
             let _ = SetWindowPos(
                 self.hwnd,
@@ -165,7 +157,7 @@ impl OsdOverlay {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOLD_ID);
             let _ = KillTimer(Some(self.hwnd), TIMER_FADE_ID);
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(self.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 }
@@ -198,74 +190,34 @@ fn primary_monitor_origin() -> (i32, i32) {
     }
 }
 
-unsafe fn get_window_state<'a>(hwnd: HWND) -> Option<&'a mut OsdWindowState> {
-    let raw = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-        )
-    };
-    if raw == 0 {
-        None
-    } else {
-        Some(unsafe { &mut *(raw as *mut OsdWindowState) })
-    }
-}
-
 unsafe extern "system" fn osd_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, GWLP_USERDATA, SetWindowLongPtrW, ShowWindow, WM_CREATE, WM_NCDESTROY,
-    };
-    match msg {
-        WM_CREATE => {
-            if lparam.0 != 0 {
-                let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+    if msg == WM_TIMER {
+        match wparam.0 {
+            TIMER_HOLD_ID => unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_HOLD_ID);
+                let _ = SetTimer(Some(hwnd), TIMER_FADE_ID, FADE_TICK_MS, None);
+            },
+            TIMER_FADE_ID => unsafe {
+                let current = (GetWindowLongPtrW(hwnd, GWLP_USERDATA).clamp(0, 255)) as u8;
+                let next = current.saturating_sub(FADE_STEP);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, isize::from(next));
+                if next == 0 {
+                    let _ = KillTimer(Some(hwnd), TIMER_FADE_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    update_layered_opacity(hwnd, None, next);
                 }
-            }
-            LRESULT(0)
+            },
+            _ => {}
         }
-        WM_TIMER => {
-            match wparam.0 {
-                TIMER_HOLD_ID => unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_HOLD_ID);
-                    let _ = SetTimer(Some(hwnd), TIMER_FADE_ID, FADE_TICK_MS, None);
-                },
-                TIMER_FADE_ID => unsafe {
-                    if let Some(st) = get_window_state(hwnd) {
-                        st.opacity = st.opacity.saturating_sub(FADE_STEP);
-                        if st.opacity == 0 {
-                            let _ = KillTimer(Some(hwnd), TIMER_FADE_ID);
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        } else {
-                            update_layered_opacity(hwnd, None, st.opacity);
-                        }
-                    } else {
-                        let _ = KillTimer(Some(hwnd), TIMER_FADE_ID);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                },
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-            if raw != 0 {
-                unsafe {
-                    drop(Box::from_raw(raw as *mut OsdWindowState));
-                }
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        return LRESULT(0);
     }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 unsafe fn update_layered_opacity(hwnd: HWND, pos: Option<(i32, i32)>, opacity: u8) {
@@ -299,7 +251,7 @@ unsafe fn update_layered_pixels(
     height: i32,
     pixels: &[u32],
     opacity: u8,
-) {
+) -> bool {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -316,7 +268,7 @@ unsafe fn update_layered_pixels(
     unsafe {
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
-            return;
+            return false;
         }
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
         let Ok(hbmp) = CreateDIBSection(
@@ -328,8 +280,10 @@ unsafe fn update_layered_pixels(
             0,
         ) else {
             let _ = DeleteDC(hdc);
-            return;
+            return false;
         };
+
+        let mut updated = false;
         if !bits.is_null() {
             ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
             let prev = SelectObject(hdc, hbmp.into());
@@ -346,7 +300,7 @@ unsafe fn update_layered_pixels(
                 SourceConstantAlpha: opacity,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            updated = UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&raw const pt_dst),
@@ -356,12 +310,14 @@ unsafe fn update_layered_pixels(
                 COLORREF(0),
                 Some(&raw const blend),
                 ULW_ALPHA,
-            );
+            )
+            .is_ok();
 
             let _ = SelectObject(hdc, prev);
         }
         let _ = DeleteObject(hbmp.into());
         let _ = DeleteDC(hdc);
+        updated
     }
 }
 
@@ -370,6 +326,28 @@ fn osd_label(state: MicState) -> &'static str {
         MicState::Live => "Mic ON",
         MicState::Muted => "Mic MUTED",
         MicState::NoDevice => "No Mic",
+    }
+}
+
+unsafe fn create_osd_font(scale: f32) -> HFONT {
+    let font_height = -((15.0 * scale).round() as i32);
+    unsafe {
+        CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        )
     }
 }
 
@@ -395,23 +373,7 @@ fn measure_gdi_text_width(label: &str, scale: f32) -> Option<i32> {
         if hdc.is_invalid() {
             return None;
         }
-        let font_height = -((15.0 * scale).round() as i32);
-        let hfont = CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            FONT_CHARSET(0),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let hfont = create_osd_font(scale);
         let prev_font = if hfont.is_invalid() {
             None
         } else {
@@ -456,7 +418,6 @@ fn render_osd_pill(state: MicState, width: usize, height: usize, scale: f32) -> 
     let half_w = cx - 0.5;
     let half_h = cy - 0.5;
 
-    // 4x4 supersampled rounded pill backdrop + border.
     for y in 0..height {
         for x in 0..width {
             let mut sum_r = 0.0f32;
@@ -471,7 +432,6 @@ fn render_osd_pill(state: MicState, width: usize, height: usize, scale: f32) -> 
                     let d = sd_rounded_box(px - cx, py - cy, half_w, half_h, radius);
                     if d <= 0.0 {
                         if d >= -border_w {
-                            // Border blended over dark backdrop
                             let out_a = border_alpha + bg_alpha * (1.0 - border_alpha);
                             let pr = border_rgb.0 * border_alpha
                                 + bg_rgb.0 * bg_alpha * (1.0 - border_alpha);
@@ -501,14 +461,11 @@ fn render_osd_pill(state: MicState, width: usize, height: usize, scale: f32) -> 
         }
     }
 
-    // Composite vector mic icon on the left side of the pill.
     let icon_size = (BASE_ICON_SIZE * scale).round() as usize;
     let icon_x = (BASE_PAD_LEFT * scale).round() as usize;
     let icon_y = height.saturating_sub(icon_size) / 2;
     render_mic_glyph_scaled(state, &mut pixels, width, icon_x, icon_y, icon_size);
 
-    // Composite crisp antialiased label via a white-on-black GDI luminance mask so GDI never
-    // zeroes out the pill's alpha channel.
     let text_x = icon_x + icon_size + (BASE_ICON_GAP * scale).round() as usize;
     composite_gdi_text(&mut pixels, width, height, text_x, label, text_rgb, scale);
 
@@ -564,23 +521,7 @@ fn composite_gdi_text(
         mask_slice.fill(0);
 
         let prev_bmp = SelectObject(hdc, hbmp.into());
-        let font_height = -((15.0 * scale).round() as i32);
-        let hfont = CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            FONT_CHARSET(0),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let hfont = create_osd_font(scale);
         let prev_font = if hfont.is_invalid() {
             None
         } else {
@@ -603,6 +544,8 @@ fn composite_gdi_text(
             &raw mut rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
+        // Flush GDI command batch before reading pixels directly from the DIB section.
+        let _ = GdiFlush();
 
         for (out_px, &mask_px) in dst.iter_mut().zip(mask_slice.iter()) {
             let mr = ((mask_px >> 16) & 0xFF) as f32;
@@ -669,11 +612,9 @@ mod tests {
                 "top-right corner must be transparent"
             );
 
-            // Center pixel must be opaque-ish dark pill.
             let center = pixels[(height / 2) * width + (width / 2)];
             assert!((center >> 24) >= 200);
 
-            // Premultiplied alpha invariant holds for every pixel.
             for &px in &pixels {
                 let a = (px >> 24) & 0xFF;
                 let r = (px >> 16) & 0xFF;

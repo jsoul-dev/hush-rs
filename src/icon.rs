@@ -132,6 +132,11 @@ pub(crate) fn render_mic_glyph_scaled(
     if size == 0 {
         return;
     }
+    assert!(
+        dst_x.saturating_add(size) <= stride
+            && dst_y.saturating_add(size).saturating_mul(stride) <= buf.len(),
+        "mic glyph destination rectangle out of bounds"
+    );
 
     let (fg_r, fg_g, fg_b, slash) = match state {
         MicState::Live => (34.0f32, 211.0, 118.0, None), // Emerald green

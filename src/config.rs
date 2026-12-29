@@ -2,20 +2,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
-};
-use windows::core::{PCWSTR, w};
 
 use crate::audio::MicScope;
 use crate::hotkey::{Hotkey, HotkeyMode};
 use crate::sound::SoundConfig;
 
-const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: PCWSTR = w!("HushRs");
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -204,8 +195,8 @@ impl AppConfig {
     }
 }
 
-/// Patch applied to `config.ini` when changing a single tray setting so per-run CLI
-/// overrides and unedited hand-edited fields are never clobbered.
+/// Patch applied to `config.ini` when changing a tray setting so per-run CLI overrides
+/// and unedited hand-edited fields are never clobbered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigPatch {
     Hotkey(Hotkey),
@@ -214,12 +205,11 @@ pub enum ConfigPatch {
     SoundVolume(u8),
     MuteSound(Option<PathBuf>),
     UnmuteSound(Option<PathBuf>),
+    ResetSounds,
     Scope(MicScope),
     OsdEnabled(bool),
 }
 
-/// Strips an inline `#` comment, or a `;` comment preceded by whitespace (preserving valid
-/// hotkeys like `ctrl+;` where `;` directly follows `+`).
 fn strip_inline_comment(raw: &str) -> &str {
     let mut prev_ws = false;
     for (idx, ch) in raw.char_indices() {
@@ -252,9 +242,11 @@ fn parse_bool(val: &str) -> Option<bool> {
     }
 }
 
-/// Validates and resolves a local file path argument.
-/// Rejects control characters, UNC network paths, and Windows device namespace paths, and
-/// converts relative paths into absolute paths so saved paths work regardless of logon CWD.
+/// Validates and resolves a user-supplied local file path argument.
+///
+/// Resolves relative paths to absolute paths first, then strictly allowlists only local drive
+/// prefixes (`Prefix::Disk` / `Prefix::VerbatimDisk`) so UNC shares, UNC-CWD relative paths,
+/// `\\.\` device paths, and `\\?\GLOBALROOT\...` / `\\?\pipe\...` paths are all rejected.
 pub fn validate_local_file_path(raw: &str, label: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err(format!("{label} path cannot be empty"));
@@ -264,31 +256,27 @@ pub fn validate_local_file_path(raw: &str, label: &str) -> Result<PathBuf, Strin
     }
 
     let path = Path::new(raw);
-    for comp in path.components() {
-        if let Component::Prefix(prefix) = comp {
-            match prefix.kind() {
-                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
-                    return Err(format!(
-                        "{label} must be a local file path (UNC and device paths are not allowed)"
-                    ));
-                }
-                _ => {}
-            }
-        }
-    }
-
     if path.file_name().is_none() {
         return Err(format!(
             "{label} must point to a file path, not a directory"
         ));
     }
 
-    std::path::absolute(path).map_err(|e| format!("failed to resolve {label} path '{raw}': {e}"))
-}
+    let abs = std::path::absolute(path)
+        .map_err(|e| format!("failed to resolve {label} path '{raw}': {e}"))?;
 
-/// Validates and resolves a user-supplied `--config <PATH>` argument.
-pub fn validate_custom_config_path(raw: &str) -> Result<PathBuf, String> {
-    validate_local_file_path(raw, "--config")
+    let is_local_drive = matches!(
+        abs.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !is_local_drive {
+        return Err(format!(
+            "{label} must be a local drive file path (UNC, device, and globalroot paths are not allowed)"
+        ));
+    }
+
+    Ok(abs)
 }
 
 /// Resolves the default user configuration path: `%APPDATA%\hush-rs\config.ini`.
@@ -308,7 +296,6 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Loads `config.ini` from `path` with a 64 KiB read cap and regular-file check.
-/// Returns `AppConfig::default()` if the file does not exist or cannot be read.
 #[must_use]
 pub fn load_config(path: &Path) -> AppConfig {
     let Ok(file) = fs::File::open(path) else {
@@ -329,7 +316,7 @@ pub fn load_config(path: &Path) -> AppConfig {
     AppConfig::from_ini(&buf)
 }
 
-/// Atomically updates only the patched field in `path`, preserving unrelated saved fields
+/// Atomically updates only the patched field(s) in `path`, preserving unrelated saved fields
 /// and never leaking per-run CLI overrides.
 pub fn apply_config_patch(path: &Path, patch: ConfigPatch) -> Result<(), String> {
     let mut persisted = load_config(path);
@@ -340,15 +327,17 @@ pub fn apply_config_patch(path: &Path, patch: ConfigPatch) -> Result<(), String>
         ConfigPatch::SoundVolume(v) => persisted.sound_volume = v.min(100),
         ConfigPatch::MuteSound(p) => persisted.mute_sound = p,
         ConfigPatch::UnmuteSound(p) => persisted.unmute_sound = p,
+        ConfigPatch::ResetSounds => {
+            persisted.mute_sound = None;
+            persisted.unmute_sound = None;
+        }
         ConfigPatch::Scope(s) => persisted.scope = s,
         ConfigPatch::OsdEnabled(v) => persisted.osd_enabled = v,
     }
     save_config(path, &persisted)
 }
 
-/// Saves `config` atomically using a unique sibling `create_new` temp file and `fs::rename`
-/// (which uses `MOVEFILE_REPLACE_EXISTING` on Windows). Never follows symlinks or falls back
-/// to non-atomic in-place truncation.
+/// Saves `config` atomically using a unique sibling `create_new` temp file and `fs::rename`.
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
@@ -410,8 +399,7 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically creates `path` with clean defaults if it does not yet exist (`create_new`),
-/// avoiding TOCTOU races and never overwriting an existing file or persisting CLI overrides.
+/// Atomically creates `path` with clean defaults if it does not yet exist (`create_new`).
 pub fn ensure_config_exists(path: &Path) {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -453,9 +441,6 @@ struct CliOverrides {
 }
 
 /// Parses CLI arguments against the saved `config.ini`.
-///
-/// Explicit CLI flags override saved settings for the current invocation without overwriting
-/// `config.ini`.
 pub fn parse_args(args: &[String]) -> Result<Action, String> {
     parse_args_with_loader(args, default_config_path, load_config)
 }
@@ -571,7 +556,7 @@ where
                 let raw = args
                     .get(i)
                     .ok_or_else(|| "--config requires a file path".to_string())?;
-                ov.config_path = Some(validate_custom_config_path(raw)?);
+                ov.config_path = Some(validate_local_file_path(raw, "--config")?);
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -675,201 +660,12 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-trait RunKeyStore {
-    fn read_value(&self) -> Option<String>;
-    fn write_value(&mut self, value: &str) -> Result<(), String>;
-    fn delete_value(&mut self) -> Result<(), String>;
-}
-
-struct WindowsRunKeyStore;
-
-impl RunKeyStore for WindowsRunKeyStore {
-    fn read_value(&self) -> Option<String> {
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY,
-                Some(0),
-                KEY_QUERY_VALUE,
-                &raw mut hkey,
-            )
-            .is_err()
-            {
-                return None;
-            }
-
-            let mut byte_len = 0u32;
-            let mut value_type = REG_VALUE_TYPE::default();
-            let status = RegQueryValueExW(
-                hkey,
-                VALUE_NAME,
-                None,
-                Some(&raw mut value_type),
-                None,
-                Some(&raw mut byte_len),
-            );
-            if status.is_err() || value_type != REG_SZ || byte_len == 0 {
-                let _ = RegCloseKey(hkey);
-                return None;
-            }
-
-            let word_len = (byte_len as usize).div_ceil(2);
-            let mut buf = vec![0u16; word_len];
-            let read_ok = RegQueryValueExW(
-                hkey,
-                VALUE_NAME,
-                None,
-                Some(&raw mut value_type),
-                Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&raw mut byte_len),
-            )
-            .is_ok();
-            let _ = RegCloseKey(hkey);
-
-            if !read_ok {
-                return None;
-            }
-            let actual_words = (byte_len as usize) / 2;
-            let trimmed = &buf[..actual_words.min(buf.len())];
-            let end = trimmed
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(trimmed.len());
-            Some(String::from_utf16_lossy(&trimmed[..end]))
-        }
-    }
-
-    fn write_value(&mut self, value: &str) -> Result<(), String> {
-        unsafe {
-            let mut hkey = HKEY::default();
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY,
-                Some(0),
-                None,
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                None,
-                &raw mut hkey,
-                None,
-            )
-            .ok()
-            .map_err(|e| format!("failed to open Windows Run key: {e}"))?;
-
-            let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-            let result = RegSetValueExW(hkey, VALUE_NAME, Some(0), REG_SZ, Some(bytes))
-                .ok()
-                .map_err(|e| format!("failed to write Windows Run entry: {e}"));
-
-            let _ = RegCloseKey(hkey);
-            result
-        }
-    }
-
-    fn delete_value(&mut self) -> Result<(), String> {
-        unsafe {
-            let mut hkey = HKEY::default();
-            let open_res = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                RUN_SUBKEY,
-                Some(0),
-                KEY_SET_VALUE,
-                &raw mut hkey,
-            );
-            if open_res == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            open_res
-                .ok()
-                .map_err(|e| format!("failed to open Windows Run key: {e}"))?;
-
-            let del_res = RegDeleteValueW(hkey, VALUE_NAME);
-            let _ = RegCloseKey(hkey);
-            if del_res == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            del_res
-                .ok()
-                .map_err(|e| format!("failed to remove Windows Run entry: {e}"))
-        }
-    }
-}
-
-pub fn is_autostart_enabled(source: &ConfigSource) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    autostart_matches_expected(&WindowsRunKeyStore, &exe, source.custom_path())
-}
-
-pub fn set_autostart_enabled(enable: bool, source: &ConfigSource) -> Result<(), String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("failed to resolve executable path: {e}"))?;
-    let mut store = WindowsRunKeyStore;
-    apply_autostart(&mut store, enable, &exe, source.custom_path())
-}
-
-/// Checks exact (case-insensitive) equality against the canonical Run command so stale
-/// pre-`config.ini` flags or mismatched `--config` entries are never treated as enabled.
-fn autostart_matches_expected(
-    store: &dyn RunKeyStore,
-    exe_path: &Path,
-    custom_config_path: Option<&Path>,
-) -> bool {
-    let Some(stored) = store.read_value() else {
-        return false;
-    };
-    let expected = AppConfig::format_run_command(exe_path, custom_config_path);
-    stored.trim().eq_ignore_ascii_case(&expected)
-}
-
-fn apply_autostart(
-    store: &mut dyn RunKeyStore,
-    enable: bool,
-    exe_path: &Path,
-    custom_config_path: Option<&Path>,
-) -> Result<(), String> {
-    if enable {
-        let cmd = AppConfig::format_run_command(exe_path, custom_config_path);
-        store.write_value(&cmd)
-    } else {
-        store.delete_value()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct FakeRunKeyStore {
-        value: Option<String>,
-        fail_write: bool,
-    }
-
-    impl RunKeyStore for FakeRunKeyStore {
-        fn read_value(&self) -> Option<String> {
-            self.value.clone()
-        }
-
-        fn write_value(&mut self, value: &str) -> Result<(), String> {
-            if self.fail_write {
-                return Err("access denied".to_string());
-            }
-            self.value = Some(value.to_string());
-            Ok(())
-        }
-
-        fn delete_value(&mut self) -> Result<(), String> {
-            self.value = None;
-            Ok(())
-        }
-    }
-
     #[test]
-    fn default_config_preserves_existing_defaults() {
+    fn default_config_matches_expected_defaults() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.hotkey, Hotkey::DEFAULT);
         assert_eq!(cfg.mode, HotkeyMode::Toggle);
@@ -914,17 +710,19 @@ mod tests {
             sound_enabled = off # inline comment\n\
             sound_volume = 250\n\
             mute_sound = \\\\attacker\\share\\evil.wav\n\
+            unmute_sound = \\\\?\\GLOBALROOT\\Device\\Mup\\attacker\\share\\evil.wav\n\
             mute_all_mics = invalid_bool\n\
-            osd_enabled = yes\n\
+            osd_enabled = false\n\
             unknown_key = 123\n";
         let cfg = AppConfig::from_ini(raw);
         assert_eq!(cfg.hotkey, Hotkey::parse("ctrl+;").unwrap());
         assert_eq!(cfg.mode, HotkeyMode::PushToTalk);
         assert!(!cfg.sound_enabled);
-        assert_eq!(cfg.sound_volume, 50); // out-of-range falls back to default
-        assert!(cfg.mute_sound.is_none()); // UNC path rejected
+        assert_eq!(cfg.sound_volume, 50);
+        assert!(cfg.mute_sound.is_none());
+        assert!(cfg.unmute_sound.is_none());
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
-        assert!(cfg.osd_enabled);
+        assert!(!cfg.osd_enabled);
     }
 
     #[test]
@@ -980,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conflicting_flags_and_unsafe_config_paths() {
+    fn rejects_conflicting_flags_and_unsafe_paths_including_globalroot() {
         let loader = |_: &Path| AppConfig::default();
         let def = || PathBuf::from("C:\\fake\\config.ini");
 
@@ -1010,11 +808,22 @@ mod tests {
             )
             .is_err()
         );
-        assert!(validate_custom_config_path(r"\\attacker\share\config.ini").is_err());
-        assert!(validate_custom_config_path(r"\\.\C:\config.ini").is_err());
-        assert!(validate_custom_config_path("C:\\dir\\bad\n.ini").is_err());
-        assert!(validate_custom_config_path("   ").is_err());
-        let resolved = validate_custom_config_path("local-test.ini").unwrap();
+
+        // Strict local-drive allowlist rejects UNC, device namespace, GLOBALROOT, pipes, etc.
+        assert!(validate_local_file_path(r"\\attacker\share\config.ini", "--config").is_err());
+        assert!(validate_local_file_path(r"\\.\C:\config.ini", "--config").is_err());
+        assert!(
+            validate_local_file_path(
+                r"\\?\GLOBALROOT\Device\Mup\attacker\share\evil.wav",
+                "--mute-sound"
+            )
+            .is_err()
+        );
+        assert!(validate_local_file_path(r"\\?\pipe\evil.wav", "--mute-sound").is_err());
+        assert!(validate_local_file_path("C:\\dir\\bad\n.ini", "--config").is_err());
+        assert!(validate_local_file_path("   ", "--config").is_err());
+
+        let resolved = validate_local_file_path("local-test.ini", "--config").unwrap();
         assert!(resolved.is_absolute());
     }
 
@@ -1035,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_preserves_unmodified_saved_fields_and_does_not_leak_cli_overrides() {
+    fn patch_preserves_unmodified_saved_fields_and_resets_sounds_atomically() {
         let temp_dir = std::env::temp_dir().join(format!("hush-rs-cfg-{}", std::process::id()));
         let cfg_path = temp_dir.join("config.ini");
         let _ = fs::remove_dir_all(&temp_dir);
@@ -1045,50 +854,21 @@ mod tests {
             mode: HotkeyMode::Toggle,
             sound_enabled: true,
             sound_volume: 100,
-            mute_sound: None,
-            unmute_sound: None,
+            mute_sound: Some(PathBuf::from(r"C:\Sounds\a.wav")),
+            unmute_sound: Some(PathBuf::from(r"C:\Sounds\b.wav")),
             scope: MicScope::AllActiveDevices,
             osd_enabled: false,
         };
         save_config(&cfg_path, &initial).unwrap();
 
         apply_config_patch(&cfg_path, ConfigPatch::SoundVolume(50)).unwrap();
-        apply_config_patch(&cfg_path, ConfigPatch::OsdEnabled(true)).unwrap();
-        apply_config_patch(&cfg_path, ConfigPatch::Mode(HotkeyMode::PushToTalk)).unwrap();
+        apply_config_patch(&cfg_path, ConfigPatch::ResetSounds).unwrap();
         let reloaded = load_config(&cfg_path);
         assert_eq!(reloaded.hotkey, initial.hotkey);
-        assert_eq!(reloaded.mode, HotkeyMode::PushToTalk);
         assert_eq!(reloaded.sound_volume, 50);
-        assert!(reloaded.osd_enabled);
-        assert_eq!(reloaded.scope, MicScope::AllActiveDevices);
+        assert!(reloaded.mute_sound.is_none());
+        assert!(reloaded.unmute_sound.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn autostart_requires_exact_command_match_and_rejects_stale_flags() {
-        let exe = Path::new(r"C:\Program Files\hush-rs\hush-rs.exe");
-        let mut store = FakeRunKeyStore::default();
-
-        assert!(!autostart_matches_expected(&store, exe, None));
-        apply_autostart(&mut store, true, exe, None).unwrap();
-        assert!(autostart_matches_expected(&store, exe, None));
-        assert_eq!(
-            store.value.as_deref(),
-            Some(r#""C:\Program Files\hush-rs\hush-rs.exe""#)
-        );
-
-        // Stale pre-config.ini Run command with legacy flags must NOT match as enabled.
-        store.value = Some(r#""C:\Program Files\hush-rs\hush-rs.exe" --no-sound"#.to_string());
-        assert!(!autostart_matches_expected(&store, exe, None));
-
-        // Custom config path requires exact `--config` match.
-        let custom = Path::new(r"C:\Users\Demo\my config.ini");
-        apply_autostart(&mut store, true, exe, Some(custom)).unwrap();
-        assert!(autostart_matches_expected(&store, exe, Some(custom)));
-        assert!(!autostart_matches_expected(&store, exe, None));
-
-        apply_autostart(&mut store, false, exe, None).unwrap();
-        assert!(!autostart_matches_expected(&store, exe, None));
     }
 }

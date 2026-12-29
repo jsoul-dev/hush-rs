@@ -155,16 +155,15 @@ hush-rs.exe --ptt --hotkey mouse4 --osd
 
 ## Architecture & Security
 
-`hush-rs` is split into 8 focused modules under `src/`:
+`hush-rs` is split into focused modules under `src/`:
 
 - [`src/main.rs`](src/main.rs) — CLI entry point, COM STA guard, and per-user/per-session Medium-IL `InstanceLock`.
 - [`src/audio.rs`](src/audio.rs) — `MicController` over an internal `CaptureBackend` seam (WASAPI production adapter + in-memory test adapter).
-- [`src/tray.rs`](src/tray.rs) — Pure in-process `TrayController` state machine separated from a thin Win32 Tray Shell adapter (eliminating `RefCell` STA re-entrancy structurally).
-- [`src/config.rs`](src/config.rs) — CLI parser, atomic `config.ini` patching, local path validation, `CommandLineToArgvW` quoting, and `HKCU\...\Run` autostart persistence.
-- [`src/hotkey.rs`](src/hotkey.rs) — Unified key table, Toggle/Push-to-Talk `HotkeyBinding` RAII guard (`RegisterHotKey` + pass-through `WH_KEYBOARD_LL`/`WH_MOUSE_LL`).
-- [`src/hotkey_dialog.rs`](src/hotkey_dialog.rs) — Native Win32 live key-capture dialog and `.wav` file picker (`OFN_NOCHANGEDIR`).
-- [`src/osd.rs`](src/osd.rs) — Anti-cheat-safe click-through topmost layered OSD pill (`UpdateLayeredWindow`, DPI-aware, smooth fade-out).
-- [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Shared supersampled ARGB vector mic rendering and heap-pinned `PlaySoundW` audio cues with custom PCM `.wav` loading and volume scaling.
+- [`src/tray/`](src/tray/) — Compiler-enforced split between pure in-process `TrayController` state machine (`controller.rs`), popup menu builder (`menu.rs`), and thin Win32 shell adapter (`mod.rs`).
+- [`src/config.rs`](src/config.rs) & [`src/autostart.rs`](src/autostart.rs) — CLI parser, atomic `config.ini` patching, strict local-drive path allowlist, `CommandLineToArgvW` quoting, and `HKCU\...\Run` autostart persistence.
+- [`src/hotkey.rs`](src/hotkey.rs) & [`src/hotkey_dialog.rs`](src/hotkey_dialog.rs) — Unified key table, shared `ModifierTracker`, `HotkeyBinding` RAII guard (`RegisterHotKey` + pass-through `WH_KEYBOARD_LL`/`WH_MOUSE_LL`), and native live key-capture dialog.
+- [`src/osd.rs`](src/osd.rs) — Anti-cheat-safe click-through topmost layered OSD pill (`UpdateLayeredWindow`, DPI-aware dynamic width, smooth fade-out).
+- [`src/icon.rs`](src/icon.rs) & [`src/sound.rs`](src/sound.rs) — Shared supersampled ARGB vector mic rendering, strict RIFF `.wav` parser & file picker, and heap-pinned `PlaySoundW` audio cues with volume scaling.
 
 See [THREAT-MODEL.md](THREAT-MODEL.md) for trust boundaries and enforced invariants, and [SECURITY.md](SECURITY.md) for reporting security issues.
 
