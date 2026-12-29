@@ -59,7 +59,7 @@ impl Drop for SoundPlayer {
 fn build_wav_words(notes: &[(f32, u32)], volume: f32) -> Box<[u16]> {
     let bytes = build_wav(notes, volume);
     let (chunks, remainder) = bytes.as_chunks::<2>();
-    debug_assert!(remainder.is_empty());
+    debug_assert_eq!(remainder, []);
     chunks
         .iter()
         .map(|&pair| u16::from_le_bytes(pair))

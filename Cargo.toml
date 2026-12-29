@@ -7,7 +7,6 @@ authors = ["jsoul-dev"]
 description = "Fast, ultra-lightweight Windows microphone mute toggle utility (Shift+Z)"
 license = "MIT"
 repository = "https://github.com/jsoul-dev/hush-rs"
-homepage = "https://github.com/jsoul-dev/hush-rs"
 readme = "README.md"
 keywords = ["windows", "microphone", "mute", "hotkey", "tray"]
 categories = ["command-line-utilities", "multimedia::audio", "os::windows-apis"]
