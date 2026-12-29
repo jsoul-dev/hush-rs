@@ -42,95 +42,17 @@ impl TrayIcons {
     }
 }
 
+const ICON_SIZE: usize = 32;
+
 /// Renders a crisp, anti-aliased 32x32 ARGB microphone icon directly into memory.
 fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
-    const SIZE: usize = 32;
-    let mut pixels = [0u32; SIZE * SIZE];
-
-    let (fg_r, fg_g, fg_b, slash) = match state {
-        MicState::Live => (34.0f32, 211.0, 118.0, false), // Emerald green
-        MicState::Muted => (239.0f32, 68.0, 68.0, true),  // Crimson red + slash
-        MicState::NoDevice => (148.0f32, 163.0, 184.0, true), // Slate gray + slash
-    };
-
-    // Supersample 4x4 per pixel for clean anti-aliased edges across DPI scales.
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let mut fg_cov = 0.0f32;
-            let mut bg_cov = 0.0f32;
-            let mut slash_cov = 0.0f32;
-            let mut cutout_cov = 0.0f32;
-
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) * 0.25;
-                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
-
-                    let dx_c = px - 16.0;
-                    let dy_c = py - 16.0;
-                    if dx_c * dx_c + dy_c * dy_c <= 15.2 * 15.2 {
-                        bg_cov += 1.0;
-                    }
-
-                    if inside_mic_glyph(px, py) {
-                        fg_cov += 1.0;
-                    }
-
-                    if slash {
-                        let d_slash = dist_to_segment(px, py, 6.0, 6.0, 26.0, 26.0);
-                        if d_slash <= 1.75 {
-                            slash_cov += 1.0;
-                        } else if d_slash <= 3.1 {
-                            cutout_cov += 1.0;
-                        }
-                    }
-                }
-            }
-
-            fg_cov /= 16.0;
-            bg_cov /= 16.0;
-            slash_cov /= 16.0;
-            cutout_cov /= 16.0;
-
-            let mut r = 18.0f32;
-            let mut g = 22.0f32;
-            let mut b = 28.0f32;
-            let mut a = bg_cov * 0.88;
-
-            let mic_alpha = fg_cov * (1.0 - cutout_cov * 0.95);
-            if mic_alpha > 0.0 {
-                r = r * (1.0 - mic_alpha) + fg_r * mic_alpha;
-                g = g * (1.0 - mic_alpha) + fg_g * mic_alpha;
-                b = b * (1.0 - mic_alpha) + fg_b * mic_alpha;
-                a = a.max(mic_alpha);
-            }
-
-            if slash_cov > 0.0 {
-                let (sr, sg, sb) = if state == MicState::Muted {
-                    (255.0, 92.0, 92.0)
-                } else {
-                    (203.0, 213.0, 225.0)
-                };
-                r = r * (1.0 - slash_cov) + sr * slash_cov;
-                g = g * (1.0 - slash_cov) + sg * slash_cov;
-                b = b * (1.0 - slash_cov) + sb * slash_cov;
-                a = a.max(slash_cov);
-            }
-
-            let alpha = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
-            let pr = ((r.clamp(0.0, 255.0) * a.clamp(0.0, 1.0)).round() as u32).min(255);
-            let pg = ((g.clamp(0.0, 255.0) * a.clamp(0.0, 1.0)).round() as u32).min(255);
-            let pb = ((b.clamp(0.0, 255.0) * a.clamp(0.0, 1.0)).round() as u32).min(255);
-
-            pixels[y * SIZE + x] = (alpha << 24) | (pr << 16) | (pg << 8) | pb;
-        }
-    }
+    let pixels = render_mic_pixels(state);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE as i32,
-            biHeight: -(SIZE as i32), // top-down DIB
+            biWidth: ICON_SIZE as i32,
+            biHeight: -(ICON_SIZE as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -140,7 +62,7 @@ fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
     };
 
     // Deterministic zeroed 1bpp AND mask (32x32 / 8 = 128 bytes); alpha channel carries transparency.
-    let mask_bits = [0u8; (SIZE / 8) * SIZE];
+    let mask_bits = [0u8; (ICON_SIZE / 8) * ICON_SIZE];
 
     unsafe {
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
@@ -161,8 +83,8 @@ fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
         ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
 
         let hbm_mask = CreateBitmap(
-            SIZE as i32,
-            SIZE as i32,
+            ICON_SIZE as i32,
+            ICON_SIZE as i32,
             1,
             1,
             Some(mask_bits.as_ptr().cast::<core::ffi::c_void>()),
@@ -190,19 +112,79 @@ fn create_mic_icon(state: MicState) -> windows::core::Result<HICON> {
     }
 }
 
+/// Renders premultiplied 32x32 ARGB pixels on a transparent background (no badge circle).
+fn render_mic_pixels(state: MicState) -> [u32; ICON_SIZE * ICON_SIZE] {
+    let mut pixels = [0u32; ICON_SIZE * ICON_SIZE];
+
+    let (fg_r, fg_g, fg_b, slash) = match state {
+        MicState::Live => (34.0f32, 211.0, 118.0, None), // Emerald green
+        MicState::Muted => (239.0f32, 68.0, 68.0, Some((255.0f32, 92.0, 92.0))), // Crimson red + slash
+        MicState::NoDevice => (125.0f32, 139.0, 158.0, Some((162.0f32, 176.0, 194.0))), // Slate gray + slash
+    };
+
+    // Supersample 4x4 per pixel, averaging premultiplied subpixels directly so
+    // anti-aliased edges against transparency never pick up a dark fringe.
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
+
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) * 0.25;
+                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+
+                    if let Some((sr, sg, sb)) = slash {
+                        let d_slash = dist_to_segment(px, py, 3.8, 3.8, 28.2, 28.2);
+                        if d_slash <= 2.0 {
+                            sum_r += sr;
+                            sum_g += sg;
+                            sum_b += sb;
+                            sum_a += 1.0;
+                            continue;
+                        }
+                        if d_slash <= 3.8 {
+                            // Clean transparent gap separating the slash from the mic behind it.
+                            continue;
+                        }
+                    }
+
+                    if inside_mic_glyph(px, py) {
+                        sum_r += fg_r;
+                        sum_g += fg_g;
+                        sum_b += fg_b;
+                        sum_a += 1.0;
+                    }
+                }
+            }
+
+            let alpha = ((sum_a / 16.0).clamp(0.0, 1.0) * 255.0).round() as u32;
+            let pr = ((sum_r / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
+            let pg = ((sum_g / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
+            let pb = ((sum_b / 16.0).clamp(0.0, 255.0).round() as u32).min(alpha);
+
+            pixels[y * ICON_SIZE + x] = (alpha << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
+
+    pixels
+}
+
 fn inside_mic_glyph(x: f32, y: f32) -> bool {
-    let capsule = dist_to_segment(x, y, 16.0, 9.8, 16.0, 14.5) <= 3.6;
+    let capsule = dist_to_segment(x, y, 16.0, 6.2, 16.0, 13.4) <= 4.7;
 
     let dx = x - 16.0;
-    let dy = y - 14.5;
+    let dy = y - 13.4;
     let r = dx.hypot(dy);
-    let cradle_arc = dy >= 0.0 && (r - 6.6).abs() <= 1.25;
+    let cradle_arc = dy >= 0.0 && (r - 8.8).abs() <= 1.65;
 
-    let cradle_left = dist_to_segment(x, y, 9.4, 13.0, 9.4, 14.8) <= 1.25;
-    let cradle_right = dist_to_segment(x, y, 22.6, 13.0, 22.6, 14.8) <= 1.25;
+    let cradle_left = dist_to_segment(x, y, 7.2, 11.2, 7.2, 13.4) <= 1.65;
+    let cradle_right = dist_to_segment(x, y, 24.8, 11.2, 24.8, 13.4) <= 1.65;
 
-    let stem = dist_to_segment(x, y, 16.0, 21.1, 16.0, 25.0) <= 1.25;
-    let base = dist_to_segment(x, y, 11.8, 25.2, 20.2, 25.2) <= 1.25;
+    let stem = dist_to_segment(x, y, 16.0, 22.2, 16.0, 28.8) <= 1.65;
+    let base = dist_to_segment(x, y, 10.0, 28.8, 22.0, 28.8) <= 1.65;
 
     capsule || cradle_arc || cradle_left || cradle_right || stem || base
 }
@@ -221,4 +203,62 @@ fn dist_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 
     let cx = x1 + t * vx;
     let cy = y1 + t * vy;
     (px - cx).hypot(py - cy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icons_have_transparent_background_and_full_size_glyph() {
+        for state in [MicState::Live, MicState::Muted, MicState::NoDevice] {
+            let pixels = render_mic_pixels(state);
+
+            // Background outside the glyph must stay fully transparent (no circle backdrop).
+            assert_eq!(pixels[0] >> 24, 0, "top-left corner must be transparent");
+            assert_eq!(
+                pixels[ICON_SIZE - 1] >> 24,
+                0,
+                "top-right corner must be transparent"
+            );
+            assert_eq!(
+                pixels[5 * ICON_SIZE + 26] >> 24,
+                0,
+                "upper-right backdrop area must be transparent"
+            );
+
+            // Premultiplied alpha invariant: every RGB channel <= alpha.
+            let mut min_y = ICON_SIZE;
+            let mut max_y = 0usize;
+            for y in 0..ICON_SIZE {
+                for x in 0..ICON_SIZE {
+                    let px = pixels[y * ICON_SIZE + x];
+                    let a = (px >> 24) & 0xFF;
+                    let r = (px >> 16) & 0xFF;
+                    let g = (px >> 8) & 0xFF;
+                    let b = px & 0xFF;
+                    assert!(r <= a && g <= a && b <= a);
+                    if a > 0 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+
+            let glyph_height = max_y - min_y + 1;
+            assert!(
+                glyph_height >= 28,
+                "expected larger tray glyph (>= 28px of 32px), got {glyph_height}px"
+            );
+        }
+
+        assert_ne!(
+            render_mic_pixels(MicState::Live),
+            render_mic_pixels(MicState::Muted)
+        );
+        assert_ne!(
+            render_mic_pixels(MicState::Muted),
+            render_mic_pixels(MicState::NoDevice)
+        );
+    }
 }
