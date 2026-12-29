@@ -9,18 +9,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CallNextHookEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, PostMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_KEYDOWN,
-    WM_KEYUP, WM_MBUTTONDOWN, WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    MSLLHOOKSTRUCT, PostMessageW, RegisterClassW, SC_KEYMENU, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_SETFONT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
+    WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -48,9 +47,90 @@ struct DialogState {
     done: bool,
 }
 
+/// Tracks physical modifier key hold state inside the capture hook so modifier combos
+/// (`Shift+Z`, `Ctrl+X`, `Alt+X`, `Win+S`, `Shift+Mouse4`) and standalone side modifiers
+/// (`LShift`, `RAlt`, `RCtrl`) both capture accurately without depending on `GetAsyncKeyState`.
+#[derive(Debug, Clone, Copy, Default)]
+struct CaptureTracker {
+    held_bits: u8,
+}
+
+impl CaptureTracker {
+    const LSHIFT: u8 = 1 << 0;
+    const RSHIFT: u8 = 1 << 1;
+    const LCTRL: u8 = 1 << 2;
+    const RCTRL: u8 = 1 << 3;
+    const LALT: u8 = 1 << 4;
+    const RALT: u8 = 1 << 5;
+    const LWIN: u8 = 1 << 6;
+    const RWIN: u8 = 1 << 7;
+
+    const fn modifier_bit(vk: u32) -> u8 {
+        match vk {
+            0xA0 | 0x10 => Self::LSHIFT,
+            0xA1 => Self::RSHIFT,
+            0xA2 | 0x11 => Self::LCTRL,
+            0xA3 => Self::RCTRL,
+            0xA4 | 0x12 => Self::LALT,
+            0xA5 => Self::RALT,
+            0x5B => Self::LWIN,
+            0x5C => Self::RWIN,
+            _ => 0,
+        }
+    }
+
+    const fn is_modifier_vk(vk: u32) -> bool {
+        Self::modifier_bit(vk) != 0
+    }
+
+    fn on_key_event(&mut self, vk: u32, pressed: bool) -> Option<Hotkey> {
+        let bit = Self::modifier_bit(vk);
+        if bit != 0 {
+            if pressed {
+                let had_other_mods = (self.held_bits & !bit) != 0;
+                self.held_bits |= bit;
+                if !had_other_mods {
+                    return Hotkey::from_parts(0, vk).ok();
+                }
+            } else {
+                self.held_bits &= !bit;
+            }
+            return None;
+        }
+
+        if !pressed {
+            return None;
+        }
+
+        Hotkey::from_parts(self.active_modifiers(), vk).ok()
+    }
+
+    fn on_mouse_button(self, vk: u32) -> Option<Hotkey> {
+        Hotkey::from_parts(self.active_modifiers(), vk).ok()
+    }
+
+    const fn active_modifiers(self) -> u32 {
+        let mut mods = 0u32;
+        if self.held_bits & (Self::LSHIFT | Self::RSHIFT) != 0 {
+            mods |= MOD_SHIFT.0;
+        }
+        if self.held_bits & (Self::LCTRL | Self::RCTRL) != 0 {
+            mods |= MOD_CONTROL.0;
+        }
+        if self.held_bits & (Self::LALT | Self::RALT) != 0 {
+            mods |= MOD_ALT.0;
+        }
+        if self.held_bits & (Self::LWIN | Self::RWIN) != 0 {
+            mods |= MOD_WIN.0;
+        }
+        mods
+    }
+}
+
 thread_local! {
     static DIALOG_STATE: RefCell<Option<DialogState>> = const { RefCell::new(None) };
     static CAPTURE_HWND: Cell<isize> = const { Cell::new(0) };
+    static CAPTURE_TRACKER: Cell<CaptureTracker> = const { Cell::new(CaptureTracker { held_bits: 0 }) };
 }
 
 struct CaptureHooks {
@@ -61,6 +141,7 @@ struct CaptureHooks {
 impl Drop for CaptureHooks {
     fn drop(&mut self) {
         CAPTURE_HWND.set(0);
+        CAPTURE_TRACKER.set(CaptureTracker::default());
         unsafe {
             if let Some(h) = self.kb.take() {
                 let _ = UnhookWindowsHookEx(h);
@@ -295,6 +376,7 @@ pub fn show_hotkey_dialog(current: Hotkey) -> Option<Hotkey> {
             });
         });
 
+        CAPTURE_TRACKER.set(CaptureTracker::default());
         CAPTURE_HWND.set(hwnd.0 as isize);
         let hooks = CaptureHooks {
             kb: SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_kb_proc), None, 0).ok(),
@@ -380,68 +462,51 @@ fn dialog_is_foreground(target_raw: isize) -> bool {
     fg.0 as isize == target_raw
 }
 
-fn current_capture_modifiers(ignore_vk: u32) -> u32 {
-    let mut mods = 0u32;
-    unsafe {
-        if !matches!(ignore_vk, 0xA2 | 0xA3)
-            && (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_CONTROL.0;
-        }
-        if !matches!(ignore_vk, 0xA4 | 0xA5)
-            && (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_ALT.0;
-        }
-        if !matches!(ignore_vk, 0xA0 | 0xA1)
-            && (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16) & 0x8000 != 0
-        {
-            mods |= MOD_SHIFT.0;
-        }
-        if ((GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16)
-            | (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16))
-            & 0x8000
-            != 0
-        {
-            mods |= MOD_WIN.0;
-        }
-    }
-    mods
-}
-
 unsafe extern "system" fn capture_kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let target_raw = CAPTURE_HWND.get();
-    if code >= 0 && lparam.0 != 0 && dialog_is_foreground(target_raw) {
+    if code >= 0 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let vk = kb.vkCode;
-            let mods = current_capture_modifiers(vk);
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let vk = kb.vkCode;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+        // Always keep modifier release state synchronized even if focus moved briefly.
+        if is_up && CaptureTracker::is_modifier_vk(vk) {
+            let mut tracker = CAPTURE_TRACKER.get();
+            let _ = tracker.on_key_event(vk, false);
+            CAPTURE_TRACKER.set(tracker);
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+
+        if dialog_is_foreground(target_raw) && is_down {
+            let mut tracker = CAPTURE_TRACKER.get();
             let hwnd = HWND(target_raw as *mut core::ffi::c_void);
 
-            if vk == u32::from(VK_ESCAPE.0) && mods == 0 {
+            if vk == u32::from(VK_ESCAPE.0) && tracker.active_modifiers() == 0 {
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_CAPTURE_CANCEL, WPARAM(0), LPARAM(0));
                 }
                 return LRESULT(1);
             }
 
-            if Hotkey::from_parts(mods, vk).is_ok() {
+            if let Some(hk) = tracker.on_key_event(vk, true) {
                 unsafe {
                     let _ = PostMessageW(
                         Some(hwnd),
                         WM_CAPTURED_HOTKEY,
-                        WPARAM(mods as usize),
-                        LPARAM(vk as isize),
+                        WPARAM(hk.modifiers() as usize),
+                        LPARAM(hk.vk() as isize),
                     );
                 }
-                // Consume key-down so Space/Enter/Alt/Tab don't trigger buttons or OS actions
-                // while capturing; key-up still flows through CallNextHookEx so Windows never
-                // sees a stuck modifier.
+            }
+            CAPTURE_TRACKER.set(tracker);
+
+            // Let modifier key-downs flow through normally so OS/keyboard state stays consistent,
+            // and consume only non-modifier keys while capturing.
+            if !CaptureTracker::is_modifier_vk(vk) {
                 return LRESULT(1);
             }
-        } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -462,15 +527,15 @@ unsafe extern "system" fn capture_mouse_proc(code: i32, wparam: WPARAM, lparam: 
             _ => None,
         };
         if let Some(vk) = vk {
-            let mods = current_capture_modifiers(vk);
-            if Hotkey::from_parts(mods, vk).is_ok() {
+            let tracker = CAPTURE_TRACKER.get();
+            if let Some(hk) = tracker.on_mouse_button(vk) {
                 let hwnd = HWND(target_raw as *mut core::ffi::c_void);
                 unsafe {
                     let _ = PostMessageW(
                         Some(hwnd),
                         WM_CAPTURED_HOTKEY,
-                        WPARAM(mods as usize),
-                        LPARAM(vk as isize),
+                        WPARAM(hk.modifiers() as usize),
+                        LPARAM(hk.vk() as isize),
                     );
                 }
                 return LRESULT(1);
@@ -544,6 +609,13 @@ unsafe extern "system" fn dialog_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_SYSCOMMAND => {
+            // Prevent Alt key release from activating the dialog's system menu while capturing.
+            if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             DIALOG_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
@@ -600,4 +672,81 @@ pub fn pick_wav_file(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
     let path_str = String::from_utf16_lossy(&file_buf[..len]);
     let _ = ptr::from_ref(&ofn);
     Some(std::path::PathBuf::from(path_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_modifier_combos_standalone_modifiers_and_mouse_combos() {
+        let mut tracker = CaptureTracker::default();
+
+        // Hold LShift -> tentative LShift, then press Z -> Shift+Z, then release both
+        assert_eq!(
+            tracker.on_key_event(0xA0, true).unwrap().display(),
+            "LShift"
+        );
+        assert_eq!(
+            tracker
+                .on_key_event(u32::from(b'Z'), true)
+                .unwrap()
+                .display(),
+            "Shift+Z"
+        );
+        assert!(tracker.on_key_event(u32::from(b'Z'), false).is_none());
+        assert!(tracker.on_key_event(0xA0, false).is_none());
+
+        // Ctrl+X
+        assert_eq!(tracker.on_key_event(0xA2, true).unwrap().display(), "LCtrl");
+        assert_eq!(
+            tracker
+                .on_key_event(u32::from(b'X'), true)
+                .unwrap()
+                .display(),
+            "Ctrl+X"
+        );
+        assert!(tracker.on_key_event(0xA2, false).is_none());
+
+        // Alt+X
+        assert_eq!(tracker.on_key_event(0xA4, true).unwrap().display(), "LAlt");
+        assert_eq!(
+            tracker
+                .on_key_event(u32::from(b'X'), true)
+                .unwrap()
+                .display(),
+            "Alt+X"
+        );
+        assert!(tracker.on_key_event(0xA4, false).is_none());
+
+        // Ctrl+Shift+M
+        assert!(tracker.on_key_event(0xA2, true).is_some());
+        assert!(tracker.on_key_event(0xA0, true).is_none());
+        assert_eq!(
+            tracker
+                .on_key_event(u32::from(b'M'), true)
+                .unwrap()
+                .display(),
+            "Ctrl+Shift+M"
+        );
+        assert!(tracker.on_key_event(0xA0, false).is_none());
+        assert!(tracker.on_key_event(0xA2, false).is_none());
+
+        // Shift+Mouse4
+        assert!(tracker.on_key_event(0xA0, true).is_some());
+        assert_eq!(
+            tracker.on_mouse_button(0x05).unwrap().display(),
+            "Shift+Mouse4"
+        );
+        assert!(tracker.on_key_event(0xA0, false).is_none());
+
+        // Bare V after all modifiers released
+        assert_eq!(
+            tracker
+                .on_key_event(u32::from(b'V'), true)
+                .unwrap()
+                .display(),
+            "V"
+        );
+    }
 }

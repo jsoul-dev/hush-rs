@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_SEMIBOLD, GetMonitorInfoW,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    GetTextExtentPoint32W, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -32,10 +32,13 @@ const HOLD_PTT_RELEASE_MS: u32 = 900;
 const FADE_TICK_MS: u32 = 16;
 const FADE_STEP: u8 = 20;
 
-const BASE_WIDTH: i32 = 148;
 const BASE_HEIGHT: i32 = 40;
 const BASE_MARGIN_X: i32 = 34;
 const BASE_MARGIN_Y: i32 = 28;
+const BASE_ICON_SIZE: f32 = 20.0;
+const BASE_PAD_LEFT: f32 = 13.0;
+const BASE_ICON_GAP: f32 = 8.0;
+const BASE_PAD_RIGHT: f32 = 15.0;
 
 /// Click-through, non-focus-stealing topmost layered OSD pill placed near the top-left of the
 /// primary monitor (inset from the very corner so it stays readable over fullscreen games and
@@ -78,7 +81,7 @@ impl OsdOverlay {
                 WS_POPUP,
                 BASE_MARGIN_X,
                 BASE_MARGIN_Y,
-                BASE_WIDTH,
+                120,
                 BASE_HEIGHT,
                 None,
                 None,
@@ -89,7 +92,7 @@ impl OsdOverlay {
             match hwnd {
                 Ok(hwnd) => Ok(Self {
                     hwnd,
-                    width: BASE_WIDTH,
+                    width: 120,
                     height: BASE_HEIGHT,
                     last_state: None,
                 }),
@@ -112,7 +115,7 @@ impl OsdOverlay {
 
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let scale = dpi as f32 / 96.0;
-            let width = (BASE_WIDTH as f32 * scale).round() as i32;
+            let width = measure_pill_width(state, scale);
             let height = (BASE_HEIGHT as f32 * scale).round() as i32;
             let margin_x = (BASE_MARGIN_X as f32 * scale).round() as i32;
             let margin_y = (BASE_MARGIN_Y as f32 * scale).round() as i32;
@@ -362,19 +365,85 @@ unsafe fn update_layered_pixels(
     }
 }
 
+fn osd_label(state: MicState) -> &'static str {
+    match state {
+        MicState::Live => "Mic ON",
+        MicState::Muted => "Mic MUTED",
+        MicState::NoDevice => "No Mic",
+    }
+}
+
+/// Computes a snug pill width tailored to the exact GDI-measured label width at `scale` so
+/// shorter labels (`Mic ON`, `No Mic`) never have leftover blank space on the right.
+fn measure_pill_width(state: MicState, scale: f32) -> i32 {
+    let label = osd_label(state);
+    let measured_text_w = measure_gdi_text_width(label, scale).unwrap_or_else(|| {
+        let fallback_base = match state {
+            MicState::Muted => 88.0,
+            MicState::Live | MicState::NoDevice => 56.0,
+        };
+        (fallback_base * scale).round() as i32
+    });
+    let chrome =
+        ((BASE_PAD_LEFT + BASE_ICON_SIZE + BASE_ICON_GAP + BASE_PAD_RIGHT) * scale).round() as i32;
+    (chrome + measured_text_w).max((96.0 * scale).round() as i32)
+}
+
+fn measure_gdi_text_width(label: &str, scale: f32) -> Option<i32> {
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let font_height = -((15.0 * scale).round() as i32);
+        let hfont = CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let prev_font = if hfont.is_invalid() {
+            None
+        } else {
+            Some(SelectObject(hdc, hfont.into()))
+        };
+
+        let wide: Vec<u16> = label.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        let ok = GetTextExtentPoint32W(hdc, &wide, &raw mut sz).as_bool();
+
+        if let Some(pf) = prev_font {
+            let _ = SelectObject(hdc, pf);
+        }
+        if !hfont.is_invalid() {
+            let _ = DeleteObject(hfont.into());
+        }
+        let _ = DeleteDC(hdc);
+
+        ok.then_some(sz.cx)
+    }
+}
+
 /// Renders the complete premultiplied ARGB pill bitmap (rounded translucent backdrop + tinted
 /// border + crisp vector mic glyph + antialiased status label).
 fn render_osd_pill(state: MicState, width: usize, height: usize, scale: f32) -> Vec<u32> {
     let mut pixels = vec![0u32; width * height];
 
-    let (border_rgb, label, text_rgb) = match state {
-        MicState::Live => ((34.0f32, 211.0, 118.0), "Mic ON", (240.0f32, 253.0, 244.0)),
-        MicState::Muted => (
-            (239.0f32, 68.0, 68.0),
-            "Mic MUTED",
-            (254.0f32, 242.0, 242.0),
-        ),
-        MicState::NoDevice => ((125.0f32, 139.0, 158.0), "No Mic", (226.0f32, 232.0, 240.0)),
+    let label = osd_label(state);
+    let (border_rgb, text_rgb) = match state {
+        MicState::Live => ((34.0f32, 211.0, 118.0), (240.0f32, 253.0, 244.0)),
+        MicState::Muted => ((239.0f32, 68.0, 68.0), (254.0f32, 242.0, 242.0)),
+        MicState::NoDevice => ((125.0f32, 139.0, 158.0), (226.0f32, 232.0, 240.0)),
     };
 
     let bg_rgb = (17.0f32, 19.0, 25.0);
@@ -433,14 +502,14 @@ fn render_osd_pill(state: MicState, width: usize, height: usize, scale: f32) -> 
     }
 
     // Composite vector mic icon on the left side of the pill.
-    let icon_size = (20.0 * scale).round() as usize;
-    let icon_x = (13.0 * scale).round() as usize;
+    let icon_size = (BASE_ICON_SIZE * scale).round() as usize;
+    let icon_x = (BASE_PAD_LEFT * scale).round() as usize;
     let icon_y = height.saturating_sub(icon_size) / 2;
     render_mic_glyph_scaled(state, &mut pixels, width, icon_x, icon_y, icon_size);
 
     // Composite crisp antialiased label via a white-on-black GDI luminance mask so GDI never
     // zeroes out the pill's alpha channel.
-    let text_x = icon_x + icon_size + (9.0 * scale).round() as usize;
+    let text_x = icon_x + icon_size + (BASE_ICON_GAP * scale).round() as usize;
     composite_gdi_text(&mut pixels, width, height, text_x, label, text_rgb, scale);
 
     pixels
@@ -581,8 +650,15 @@ mod tests {
 
     #[test]
     fn renders_premultiplied_rounded_pill_with_transparent_corners() {
+        let live_w = measure_pill_width(MicState::Live, 1.0);
+        let muted_w = measure_pill_width(MicState::Muted, 1.0);
+        assert!(
+            live_w < muted_w,
+            "Mic ON pill ({live_w}px) should be narrower than Mic MUTED ({muted_w}px)"
+        );
+
         for state in [MicState::Live, MicState::Muted, MicState::NoDevice] {
-            let width = BASE_WIDTH as usize;
+            let width = measure_pill_width(state, 1.0) as usize;
             let height = BASE_HEIGHT as usize;
             let pixels = render_osd_pill(state, width, height, 1.0);
             assert_eq!(pixels.len(), width * height);

@@ -1335,7 +1335,7 @@ mod tests {
         let mut ctrl = TrayController::new(AppConfig::default(), false, live_status("Yeti", 1));
 
         let effects = ctrl.on_toggle_completed(muted_status("Yeti", 1));
-        assert_eq!(effects.len(), 2);
+        assert_eq!(effects.len(), 3);
         assert_eq!(
             effects[0],
             TrayEffect::UpdateTrayIcon(TrayView {
@@ -1344,6 +1344,14 @@ mod tests {
             })
         );
         assert_eq!(effects[1], TrayEffect::PlayCue(Cue::Muted));
+        assert_eq!(
+            effects[2],
+            TrayEffect::ShowOsd {
+                state: MicState::Muted,
+                persistent: false,
+                short_hold: false,
+            }
+        );
 
         let effects2 = ctrl.on_toggle_completed(live_status("Yeti", 2));
         assert_eq!(
@@ -1354,6 +1362,14 @@ mod tests {
             })
         );
         assert_eq!(effects2[1], TrayEffect::PlayCue(Cue::Unmuted));
+        assert_eq!(
+            effects2[2],
+            TrayEffect::ShowOsd {
+                state: MicState::Live,
+                persistent: false,
+                short_hold: false,
+            }
+        );
     }
 
     #[test]
@@ -1484,10 +1500,16 @@ mod tests {
     fn volume_custom_sound_and_osd_patch_only_changed_fields() {
         let mut ctrl = TrayController::new(AppConfig::default(), false, live_status("Mic", 1));
 
-        let vol_eff = ctrl.on_menu_command(MenuCommand::SetVolume(50));
-        assert_eq!(ctrl.config.sound_volume, 50);
-        assert!(vol_eff.contains(&TrayEffect::PatchConfig(ConfigPatch::SoundVolume(50))));
+        let vol_eff = ctrl.on_menu_command(MenuCommand::SetVolume(75));
+        assert_eq!(ctrl.config.sound_volume, 75);
+        assert!(vol_eff.contains(&TrayEffect::PatchConfig(ConfigPatch::SoundVolume(75))));
         assert!(vol_eff.contains(&TrayEffect::PlayCue(Cue::Unmuted)));
+
+        // OSD defaults to ON; toggling turns it OFF, then toggling again turns it back ON.
+        let osd_off = ctrl.on_menu_command(MenuCommand::ToggleOsd);
+        assert!(!ctrl.config.osd_enabled);
+        assert!(osd_off.contains(&TrayEffect::PatchConfig(ConfigPatch::OsdEnabled(false))));
+        assert!(osd_off.contains(&TrayEffect::HideOsd));
 
         let osd_on = ctrl.on_menu_command(MenuCommand::ToggleOsd);
         assert!(ctrl.config.osd_enabled);
@@ -1497,10 +1519,6 @@ mod tests {
             persistent: false,
             short_hold: false,
         }));
-
-        let osd_off = ctrl.on_menu_command(MenuCommand::ToggleOsd);
-        assert!(!ctrl.config.osd_enabled);
-        assert!(osd_off.contains(&TrayEffect::HideOsd));
     }
 
     #[test]

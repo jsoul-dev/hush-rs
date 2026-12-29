@@ -61,11 +61,11 @@ impl Default for AppConfig {
             hotkey: Hotkey::DEFAULT,
             mode: HotkeyMode::Toggle,
             sound_enabled: true,
-            sound_volume: 100,
+            sound_volume: 50,
             mute_sound: None,
             unmute_sound: None,
             scope: MicScope::AllActiveDevices,
-            osd_enabled: false,
+            osd_enabled: true,
         }
     }
 }
@@ -874,11 +874,11 @@ mod tests {
         assert_eq!(cfg.hotkey, Hotkey::DEFAULT);
         assert_eq!(cfg.mode, HotkeyMode::Toggle);
         assert!(cfg.sound_enabled);
-        assert_eq!(cfg.sound_volume, 100);
+        assert_eq!(cfg.sound_volume, 50);
         assert!(cfg.mute_sound.is_none());
         assert!(cfg.unmute_sound.is_none());
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
-        assert!(!cfg.osd_enabled);
+        assert!(cfg.osd_enabled);
     }
 
     #[test]
@@ -921,7 +921,7 @@ mod tests {
         assert_eq!(cfg.hotkey, Hotkey::parse("ctrl+;").unwrap());
         assert_eq!(cfg.mode, HotkeyMode::PushToTalk);
         assert!(!cfg.sound_enabled);
-        assert_eq!(cfg.sound_volume, 100); // out-of-range falls back to default
+        assert_eq!(cfg.sound_volume, 50); // out-of-range falls back to default
         assert!(cfg.mute_sound.is_none()); // UNC path rejected
         assert_eq!(cfg.scope, MicScope::AllActiveDevices);
         assert!(cfg.osd_enabled);

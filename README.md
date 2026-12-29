@@ -37,8 +37,8 @@
   - Programmatic 32×32 transparent anti-aliased tray icons (green = **ON**, red slashed = **MUTED**, gray slashed = **No device**) — no external `.ico` or `.wav` files required.
   - Built-in subtle rising/falling sine chimes via in-memory `PlaySoundW`, plus optional **custom `.wav` files** for Mute and Unmute cues (**Sound ▸ Set Mute Sound… / Set Unmute Sound…**) and **volume control** (`25%`, `50%`, `75%`, `100%`, or any `0–100` in `config.ini`). Missing/invalid custom files automatically fall back to the built-in chimes.
   - Auto-recovers the tray icon if Windows Explorer restarts (`TaskbarCreated`).
-- **Optional On-Screen Status Overlay (OSD)**:
-  - **OFF by default** — enable **Show On-Screen Status** in the tray menu to display a compact, click-through, non-focus-stealing translucent pill inset from the top-left of your primary monitor (`Mic ON` / `Mic MUTED`).
+- **On-Screen Status Overlay (OSD)**:
+  - **ON by default** (toggleable via **Show On-Screen Status** in the tray menu) — displays a compact, auto-sized, click-through, non-focus-stealing translucent pill inset from the top-left of your primary monitor (`Mic ON` / `Mic MUTED`).
   - Anti-cheat-safe native Win32 topmost layered window (zero DLL injection) that renders over desktop apps, borderless-windowed games, and modern DX12/Windows 11 fullscreen games.
 - **Persistent `config.ini` & UAC-free autostart**:
   - Saves tray changes atomically to `%APPDATA%\hush-rs\config.ini` without clobbering unrelated fields or leaking per-run CLI overrides.
@@ -103,11 +103,11 @@ On first tray launch, `hush-rs` automatically creates `%APPDATA%\hush-rs\config.
 hotkey = shift+z
 mode = toggle
 sound_enabled = true
-sound_volume = 100
+sound_volume = 50
 mute_sound =
 unmute_sound =
 mute_all_mics = true
-osd_enabled = false
+osd_enabled = true
 ```
 
 - Every tray menu change atomically patches only that setting in `config.ini` (preserving manual edits).
@@ -126,10 +126,10 @@ One-shot CLI flags work even while the tray app is already running, and inherit 
 | `--hotkey <KEYS>` | Override global hotkey for this run (default: `shift+z`, e.g. `v`, `ralt`, `mouse4`, `ctrl+shift+m`) |
 | `--ptt` / `--toggle-mode` | Use Push-to-Talk or Toggle mode (default) for this run |
 | `--sound` / `--no-sound` | Enable or disable mute/unmute audio cue for this run |
-| `--volume <0-100>` | Override sound cue volume for this run (default: `100`) |
+| `--volume <0-100>` | Override sound cue volume for this run (default: `50`) |
 | `--mute-sound <PATH>` | Override mute `.wav` sound cue for this run |
 | `--unmute-sound <PATH>` | Override unmute `.wav` sound cue for this run |
-| `--osd` / `--no-osd` | Enable or disable the top-left on-screen status overlay for this run (default: OFF) |
+| `--osd` / `--no-osd` | Enable (default) or disable the top-left on-screen status overlay for this run |
 | `--all-mics` / `--default-mic` | Control all active microphones (default) or only default capture device(s) for this run |
 | `--config <PATH>` | Use a custom local `config.ini` file path |
 | `--status` | Print current microphone mute status (`Mic: ON` / `Mic: MUTED`) and exit |

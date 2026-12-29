@@ -21,7 +21,7 @@ pub struct SoundConfig {
 impl Default for SoundConfig {
     fn default() -> Self {
         Self {
-            volume: 100,
+            volume: 50,
             mute_path: None,
             unmute_path: None,
         }
