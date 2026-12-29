@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **Push-to-Talk mode** (`Mode ▸ Push-to-Talk` or `--ptt`): shares the configured hotkey, starts muted on entry, unmutes while held (works alongside game modifiers like `Shift`/`Ctrl`), includes a 150 ms release tail, and runs a 300 ms UIPI watchdog so dropped `WM_KEYUP` events can never stick the mic open.
+- **Unified single-key & mouse-button hotkeys + live Hotkey Capture dialog** (`Change Hotkey…`): bind modifier combos (`Shift+Z`, `Ctrl+X`, `Alt+X`, `Win+S`, `Shift+Mouse4`), bare single keys (`V`, `CapsLock`, `RAlt`, `Num0`–`Num9`, `F1`–`F24`), or mouse buttons (`Mouse3`/`Mouse4`/`Mouse5`) for both Toggle and Push-to-Talk, saving only after binding succeeds.
+- **Custom `.wav` mute/unmute sound cues & volume control** (`Sound ▸ Volume ▸` `25%`/`50%`/`75%`/`100%`, `Set Mute Sound…`, `Set Unmute Sound…`, `Reset to Default Sounds`, `--volume`, `--mute-sound`, `--unmute-sound`): scales built-in chimes and strictly RIFF-validated local PCM/IEEE-float `.wav` files (≤ 2 MiB) in memory with automatic fallback to built-in chimes.
+- **Top-left On-Screen Status Overlay (OSD)** (`Show On-Screen Status`, ON by default; `--osd` / `--no-osd`): anti-cheat-safe, click-through, non-focus-stealing topmost layered pill (`UpdateLayeredWindow`) inset near the top-left of the primary monitor with dynamic DPI-scaled width per state (`Mic ON` / `Mic MUTED`) and smooth fade-out.
+
+### Changed
+- Default `sound_volume` set to `50` and `osd_enabled` set to `true` (keeping `Toggle` mode, `Shift+Z`, built-in chimes ON, and `Mute All Microphones` ON as defaults).
+- Hardened local file path validation to resolve relative paths first and strictly allowlist local drive prefixes (`Disk` / `VerbatimDisk`), blocking UNC, device namespace, `\\?\GLOBALROOT\...`, and pipe paths.
+- Split tray architecture into `src/tray/{mod,controller,menu}.rs` and extracted `src/autostart.rs`.
+
 ## [0.1.2] - 2026-12-30
 
 ### Changed
@@ -38,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-user, per-session, Medium-IL private namespace single-instance lock (`HushRsNS`).
 - Threat model ([THREAT-MODEL.md](THREAT-MODEL.md)), strict Clippy pedantic lint gate, unit test suite, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jsoul-dev/hush-rs/releases/tag/v0.1.0
