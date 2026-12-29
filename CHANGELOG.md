@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+### Added
+- New **Cut H** brand identity kit in `assets/logo/` (SVG masters, light/dark horizontal & stacked lockups, 16 px small cut, monochrome/PNG variants, web & Windows icons, and `BRAND-GUIDELINES.md`).
+- Embedded `Cut H` multi-size Windows application icon (`16/32/48/256 px`) directly into `hush-rs.exe` via a zero-dependency `build.rs`.
+- Auto-switching dark/light `<picture>` logo header in `README.md`.
+
+### Changed
+- Bumped GitHub Actions `actions/checkout` to `v7` across CI and release workflows.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added
@@ -20,5 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-user, per-session, Medium-IL private namespace single-instance lock (`HushRsNS`).
 - Threat model ([THREAT-MODEL.md](THREAT-MODEL.md)), strict Clippy pedantic lint gate, unit test suite, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jsoul-dev/hush-rs/releases/tag/v0.1.0
