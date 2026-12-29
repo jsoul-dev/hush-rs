@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+### Changed
+- Reordered and decluttered the right-click tray menu: removed the redundant `Toggle Mic` item, grouped `Mode (Toggle/Push-to-Talk) ▸`, `Hotkey: …`, and `Pause Hotkey` above `Sound (50%/Off) ▸`, `Show On-Screen Status`, `Mute All Microphones`, and `Start with Windows`, and added the current `hush-rs vX.Y.Z` version footer above `Quit`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
@@ -51,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-user, per-session, Medium-IL private namespace single-instance lock (`HushRsNS`).
 - Threat model ([THREAT-MODEL.md](THREAT-MODEL.md)), strict Clippy pedantic lint gate, unit test suite, and GitHub Actions CI & release workflows.
 
-[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jsoul-dev/hush-rs/compare/v0.1.0...v0.1.1
